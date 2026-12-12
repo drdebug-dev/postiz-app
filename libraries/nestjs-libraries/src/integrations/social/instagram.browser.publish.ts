@@ -1,10 +1,11 @@
 import { rmSync } from 'fs';
+import { writeFile } from 'fs/promises';
 import {
   BadBody,
   Disconnect,
 } from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import { setHeartbeatDetails } from '@gitroom/nestjs-libraries/temporal/temporal.heartbeat';
-import type { Browser, BrowserContext, Locator, Page } from 'playwright';
+import type { Browser, BrowserContext, FileChooser, Locator, Page } from 'playwright';
 import {
   INSTAGRAM_APP_ID,
   INSTAGRAM_CHECKPOINT,
@@ -248,17 +249,123 @@ const captionBox = (page: Page) =>
     )
     .first();
 
-const openComposer = async (page: Page) => {
-  setHeartbeatDetails('instagram-browser: open composer');
-  const trigger = page
-    .getByRole('link', { name: 'New post' })
-    .or(page.getByRole('button', { name: 'New post' }))
-    .or(page.locator('[aria-label="New post"]'))
+type ComposerFileInput = {
+  setInputFiles: (files: string[]) => Promise<void>;
+};
+
+const redactSecrets = (value: string) =>
+  value
+    .replace(/sessionid=[^;\s&]+/gi, 'sessionid=[redacted]')
+    .replace(/csrftoken=[^;\s&]+/gi, 'csrftoken=[redacted]');
+
+// A composer failure leaves the page on screen. The screenshot and URL stay
+// in the container so the missing file input can be checked without cookies.
+export const saveComposerDebug = async (page: Page) => {
+  const stamp = Date.now();
+  const png = `/tmp/instagram-debug-${stamp}.png`;
+  const txt = `/tmp/instagram-debug-${stamp}.txt`;
+  try {
+    await page.screenshot({ path: png, fullPage: true, timeout: 8000 });
+    await writeFile(txt, redactSecrets(page.url()), 'utf8');
+    return png;
+  } catch {
+    return undefined;
+  }
+};
+
+const createTrigger = (page: Page) =>
+  page
+    .getByRole('link', { name: /^(?:new post|create)$/i })
+    .or(page.getByRole('button', { name: /^(?:new post|create)$/i }))
+    .or(page.locator('[aria-label="New post" i], [aria-label="Create" i]'))
     .first();
+
+const postMenuItem = (page: Page) =>
+  page
+    .getByRole('link', { name: /^post$/i })
+    .or(page.getByRole('button', { name: /^post$/i }))
+    .or(page.getByRole('menuitem', { name: /^post$/i }))
+    .or(
+      page
+        .locator('[role="menu"] span, [role="dialog"] span')
+        .filter({ hasText: /^Post$/ })
+    )
+    .first();
+
+const fileInput = (page: Page) => page.locator('input[type="file"]').first();
+
+const firstComposerStep = (input: Locator, menuItem: Locator) =>
+  new Promise<'file' | 'menu' | undefined>((resolve) => {
+    let left = 2;
+    let settled = false;
+    const done = (value: 'file' | 'menu' | undefined) => {
+      if (settled) {
+        return;
+      }
+      if (value) {
+        settled = true;
+        resolve(value);
+        return;
+      }
+      left -= 1;
+      if (left === 0) {
+        settled = true;
+        resolve(undefined);
+      }
+    };
+    input
+      .waitFor({ state: 'attached', timeout: 5000 })
+      .then(() => done('file'))
+      .catch(() => done(undefined));
+    menuItem
+      .waitFor({ state: 'visible', timeout: 5000 })
+      .then(() => done('menu'))
+      .catch(() => done(undefined));
+  });
+
+const fileChooserInput = (chooser: FileChooser): ComposerFileInput => ({
+  setInputFiles: (files: string[]) => chooser.setFiles(files),
+});
+
+export const openComposer = async (page: Page): Promise<ComposerFileInput> => {
+  setHeartbeatDetails('instagram-browser: open composer');
+  const trigger = createTrigger(page);
   await trigger.click({ timeout: 20000 });
-  const input = page.locator('input[type="file"]').first();
-  await input.waitFor({ state: 'attached', timeout: 20000 });
-  return input;
+  const input = fileInput(page);
+  const menuItem = postMenuItem(page);
+  const opened = await firstComposerStep(input, menuItem);
+  if (opened === 'menu') {
+    const attached = await input
+      .waitFor({ state: 'attached', timeout: 200 })
+      .then(() => true)
+      .catch(() => false);
+    if (!attached) {
+      await menuItem.click({ timeout: 5000 });
+    }
+  }
+  try {
+    await input.waitFor({ state: 'attached', timeout: 20000 });
+    return input;
+  } catch (err) {
+    const select = page
+      .getByRole('button', { name: /select from computer/i })
+      .first();
+    if (await select.isVisible().catch(() => false)) {
+      const chooserPromise = page
+        .waitForEvent('filechooser', { timeout: 20000 })
+        .catch(() => undefined);
+      try {
+        await select.click();
+        const chooser = await chooserPromise;
+        if (chooser) {
+          return fileChooserInput(chooser);
+        }
+      } catch {
+        chooserPromise.catch(() => undefined);
+      }
+    }
+    throw err;
+  }
 };
 
 const advanceToCaption = async (page: Page, video: boolean) => {
@@ -571,12 +678,13 @@ export const publishInstagramBrowserPost = (input: {
   withBrowserLock(async () => {
     let browser: Browser | undefined;
     let context: BrowserContext | undefined;
+    let page: Page | undefined;
     try {
       setHeartbeatDetails('instagram-browser: launch');
       const launched = await launchInstagramContext(input.session);
       browser = launched.browser;
       context = launched.context;
-      const page = await context.newPage();
+      page = await context.newPage();
       page.setDefaultTimeout(45_000);
       page.setDefaultNavigationTimeout(60_000);
       setHeartbeatDetails('instagram-browser: open instagram');
@@ -596,7 +704,14 @@ export const publishInstagramBrowserPost = (input: {
         input.username
       );
     } catch (err) {
+      const debugPath =
+        page && !(err instanceof Disconnect)
+          ? await saveComposerDebug(page)
+          : undefined;
       if (err instanceof Disconnect || err instanceof BadBody) {
+        if (err instanceof BadBody && debugPath) {
+          console.log(`Instagram browser publish failed: ${debugPath}`);
+        }
         throw err;
       }
       const message = err instanceof Error ? err.message : String(err);
@@ -609,10 +724,9 @@ export const publishInstagramBrowserPost = (input: {
         );
       }
       console.log(
-        `Instagram browser publish failed: ${message.replace(
-          /sessionid=[^;\s]+/gi,
-          'sessionid=[redacted]'
-        ).slice(0, 500)}`
+        `Instagram browser publish failed: ${message
+          .replace(/sessionid=[^;\s]+/gi, 'sessionid=[redacted]')
+          .slice(0, 500)}${debugPath ? ` ${debugPath}` : ''}`
       );
       throw composerError(
         'Instagram could not be published from the saved browser session. If Instagram asked you to log in, pass a checkpoint, or enter a 2FA code, finish that in your browser and reconnect this channel. Otherwise try again with a JPG, PNG, or MP4.'
