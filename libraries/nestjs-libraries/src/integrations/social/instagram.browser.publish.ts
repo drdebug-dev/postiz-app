@@ -249,88 +249,117 @@ const captionBox = (page: Page) =>
     )
     .first();
 
-const CAPTION_IN_DIALOG =
-  '[aria-label="Write a caption..."], [aria-label="Write a caption"], textarea[aria-label*="caption" i], div[role="textbox"][aria-label*="caption" i]';
-
 const clickableAncestor = (item: Locator) =>
   item.locator(
     'xpath=ancestor-or-self::*[self::a or self::button or @role="button" or @role="link" or (@tabindex and number(@tabindex) >= 0)][1]'
   );
 
-const clickVisible = async (item: Locator) => {
-  const clickable = clickableAncestor(item);
-  if ((await clickable.count().catch(() => 0)) > 0) {
-    await clickable.first().click({ timeout: 5000 });
-    return;
-  }
-  await item.click({ timeout: 5000 });
-};
+const REELS_HEADING = 'Video posts are now shared as reels';
 
-const dialogHasCaption = async (dialog: Locator) =>
-  dialog
-    .locator(CAPTION_IN_DIALOG)
+export const reelsInterstitialVisible = async (page: Page) =>
+  page
+    .getByText(REELS_HEADING, { exact: false })
     .first()
     .isVisible()
     .catch(() => false);
 
-const INTERSTITIAL_ACTION = /^(ok|got it|not now|continue)$/i;
+const tryDismissStrategy = async (
+  page: Page,
+  strategy: string,
+  attempt: () => Promise<void>
+) => {
+  try {
+    await attempt();
+  } catch {
+    return false;
+  }
+  await page.waitForTimeout(700);
+  if (await reelsInterstitialVisible(page)) {
+    return false;
+  }
+  console.log(`Instagram interstitial dismissed via ${strategy}`);
+  return true;
+};
 
 // Crop is often covered by "Video posts are now shared as reels" with a full-width
-// OK control that is not always exposed as a role=button named exactly "OK".
+// blue OK. The modal can nest inside the Crop dialog, so do not filter it out.
 export const dismissInterstitials = async (page: Page): Promise<boolean> => {
-  const okRole = page.getByRole('button', { name: /^ok$/i }).first();
-  if (await okRole.isVisible().catch(() => false)) {
-    await okRole.click({ timeout: 5000 });
-    await page.waitForTimeout(800);
+  if (!(await reelsInterstitialVisible(page))) {
+    return false;
+  }
+
+  if (
+    await tryDismissStrategy(page, 'role-button-ok', async () => {
+      await page
+        .getByRole('button', { name: 'OK', exact: true })
+        .last()
+        .click({ force: true, timeout: 3000 });
+    })
+  ) {
     return true;
   }
 
-  const okInDialog = page
-    .locator('[role="dialog"]')
-    .getByText(/^ok$/i, { exact: true })
-    .first();
-  if (await okInDialog.isVisible().catch(() => false)) {
-    await clickVisible(okInDialog);
-    await page.waitForTimeout(800);
+  if (
+    await tryDismissStrategy(page, 'text-ok-ancestor', async () => {
+      const ok = page.getByText('OK', { exact: true }).last();
+      const clickable = clickableAncestor(ok);
+      if ((await clickable.count().catch(() => 0)) > 0) {
+        await clickable.first().click({ force: true, timeout: 3000 });
+        return;
+      }
+      await ok.click({ force: true, timeout: 3000 });
+    })
+  ) {
     return true;
   }
 
-  const reelsDialog = page
-    .locator('[role="dialog"]')
-    .filter({ hasText: /shared as reels/i })
-    .first();
-  if (await reelsDialog.isVisible().catch(() => false)) {
-    const action = reelsDialog
-      .getByRole('button', { name: INTERSTITIAL_ACTION })
-      .or(reelsDialog.getByText(INTERSTITIAL_ACTION))
-      .first();
-    if (await action.isVisible().catch(() => false)) {
-      await clickVisible(action);
-      await page.waitForTimeout(800);
-      return true;
-    }
+  if (
+    await tryDismissStrategy(page, 'css-has-text-ok', async () => {
+      await page
+        .locator('button:has-text("OK"), div[role="button"]:has-text("OK")')
+        .last()
+        .click({ force: true, timeout: 3000 });
+    })
+  ) {
+    return true;
   }
 
-  const dialogs = page.locator('[role="dialog"]');
-  const total = await dialogs.count().catch(() => 0);
-  for (let index = 0; index < total; index++) {
-    const dialog = dialogs.nth(index);
-    if (!(await dialog.isVisible().catch(() => false))) {
-      continue;
-    }
-    if (await dialogHasCaption(dialog)) {
-      continue;
-    }
-    const action = dialog
-      .getByRole('button', { name: INTERSTITIAL_ACTION })
-      .or(dialog.getByText(/^(OK|Got it|Not now|Continue)$/))
-      .first();
-    if (!(await action.isVisible().catch(() => false))) {
-      continue;
-    }
-    await clickVisible(action);
-    await page.waitForTimeout(800);
+  if (
+    await tryDismissStrategy(page, 'mouse-click-ok', async () => {
+      const box = await page.getByText('OK', { exact: true }).last().boundingBox();
+      if (!box) {
+        throw new Error('ok_bbox_missing');
+      }
+      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    })
+  ) {
     return true;
+  }
+
+  if (
+    await tryDismissStrategy(page, 'keyboard-enter', async () => {
+      await page.keyboard.press('Enter');
+    })
+  ) {
+    return true;
+  }
+
+  return false;
+};
+
+// The reels notice often appears a few seconds after the video starts processing.
+export const waitForReelsInterstitial = async (page: Page) => {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    if (await reelsInterstitialVisible(page)) {
+      if (await dismissInterstitials(page)) {
+        return true;
+      }
+    }
+    await page.waitForTimeout(500);
+  }
+  if (await reelsInterstitialVisible(page)) {
+    return dismissInterstitials(page);
   }
   return false;
 };
@@ -350,10 +379,23 @@ export const saveComposerDebug = async (page: Page) => {
   const stamp = Date.now();
   const png = `/tmp/instagram-debug-${stamp}.png`;
   const txt = `/tmp/instagram-debug-${stamp}.txt`;
+  const html = `/tmp/instagram-debug-${stamp}.html`;
   try {
     await page.screenshot({ path: png, fullPage: true, timeout: 8000 });
     await writeFile(txt, redactSecrets(page.url()), 'utf8');
-    return png;
+    const dialogs = page.locator('[role="dialog"]');
+    const total = await dialogs.count().catch(() => 0);
+    const parts: string[] = [];
+    for (let index = 0; index < total; index++) {
+      const raw = await dialogs
+        .nth(index)
+        .evaluate((node) => (node as HTMLElement).outerHTML)
+        .catch(() => '');
+      parts.push(redactSecrets(String(raw || '').slice(0, 20_000)));
+    }
+    await writeFile(html, parts.join('\n\n<!-- dialog -->\n\n'), 'utf8');
+    console.log(`Instagram composer debug html=${html}`);
+    return `${png} ${html}`;
   } catch {
     return undefined;
   }
@@ -570,7 +612,7 @@ const publishInPage = async (
   const input = await openComposer(page);
   setHeartbeatDetails('instagram-browser: upload media');
   await input.setInputFiles(files);
-  await dismissInterstitials(page);
+  await waitForReelsInterstitial(page);
   const box = await advanceToCaption(page, video);
   if (caption.trim()) {
     setHeartbeatDetails('instagram-browser: caption');

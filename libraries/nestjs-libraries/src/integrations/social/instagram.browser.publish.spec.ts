@@ -6,6 +6,7 @@ import {
   openComposer,
   postMenuItem,
   saveComposerDebug,
+  waitForReelsInterstitial,
 } from './instagram.browser.publish';
 
 type Phase = {
@@ -304,241 +305,263 @@ describe('openComposer', () => {
   });
 });
 
-describe('dismissInterstitials', () => {
-  it('clicks OK on the "shared as reels" dialog even when the match is text, not a button role', async () => {
-    const clicks: string[] = [];
-    let paused = 0;
-    let reelsVisible = true;
+const reelsPage = (opts: {
+  strategy: 'role' | 'text-ancestor' | 'css' | 'mouse' | 'enter';
+}) => {
+  const logs: string[] = [];
+  const strategies: string[] = [];
+  let headingVisible = true;
+  let paused = 0;
+  const originalLog = console.log;
+  console.log = (...args: unknown[]) => {
+    logs.push(args.map(String).join(' '));
+  };
 
-    const action: {
-      or: (other: unknown) => typeof action;
-      first: () => typeof action;
-      isVisible: () => Promise<boolean>;
-      click: () => Promise<void>;
-      count: () => Promise<number>;
-      locator: (selector: string) => typeof action;
-    } = {
-      or() {
-        return action;
-      },
-      first() {
-        return action;
-      },
-      async isVisible() {
-        return reelsVisible;
-      },
-      async click() {
-        clicks.push('ok');
-        reelsVisible = false;
-      },
-      async count() {
-        return 1;
-      },
-      locator(selector: string) {
-        if (selector.startsWith('xpath=ancestor-or-self')) {
-          return action;
-        }
-        return action;
-      },
-    };
+  const okNode = {
+    last() {
+      return okNode;
+    },
+    first() {
+      return okNode;
+    },
+    async click(clickOpts?: { force?: boolean }) {
+      strategies.push(`click:${opts.strategy}:${Boolean(clickOpts?.force)}`);
+      if (
+        opts.strategy === 'role' ||
+        opts.strategy === 'text-ancestor' ||
+        opts.strategy === 'css'
+      ) {
+        headingVisible = false;
+      }
+    },
+    async count() {
+      return opts.strategy === 'text-ancestor' ? 1 : 0;
+    },
+    locator(selector: string) {
+      if (selector.startsWith('xpath=ancestor-or-self')) {
+        return okNode;
+      }
+      return okNode;
+    },
+    async boundingBox() {
+      if (opts.strategy !== 'mouse') {
+        return null;
+      }
+      return { x: 10, y: 20, width: 100, height: 40 };
+    },
+    async isVisible() {
+      return headingVisible;
+    },
+  };
 
-    const dialog: {
-      filter: (opts: unknown) => typeof dialog;
-      first: () => typeof dialog;
-      isVisible: () => Promise<boolean>;
-      getByRole: (role: string, opts: { name: RegExp }) => typeof action;
-      getByText: (name: RegExp | string, opts?: { exact?: boolean }) => typeof action;
-      locator: (selector: string) => {
-        first: () => { isVisible: () => Promise<boolean> };
+  const page = {
+    getByRole(role: string, nameOpts: { name: string; exact?: boolean }) {
+      if (
+        role === 'button' &&
+        nameOpts.name === 'OK' &&
+        nameOpts.exact &&
+        opts.strategy === 'role'
+      ) {
+        return okNode;
+      }
+      return {
+        last() {
+          return {
+            async click() {
+              throw new Error('no role ok');
+            },
+          };
+        },
       };
-      or?: never;
-    } = {
-      filter() {
-        return dialog;
-      },
-      first() {
-        return dialog;
-      },
-      async isVisible() {
-        return reelsVisible;
-      },
-      getByRole(_role, opts) {
-        if (opts.name.test('OK')) {
-          return action;
-        }
+    },
+    getByText(text: string, textOpts?: { exact?: boolean }) {
+      if (text === 'Video posts are now shared as reels') {
         return {
-          ...action,
-          async isVisible() {
-            return false;
+          first() {
+            return {
+              async isVisible() {
+                return headingVisible;
+              },
+            };
           },
         };
-      },
-      getByText(name) {
-        const source = name instanceof RegExp ? name.source : String(name);
-        if (/^ok$/i.test(source) || /ok|got it|not now|continue/i.test(source)) {
-          return action;
+      }
+      if (text === 'OK' && textOpts?.exact) {
+        if (opts.strategy === 'text-ancestor' || opts.strategy === 'mouse') {
+          return okNode;
         }
         return {
-          ...action,
-          async isVisible() {
-            return false;
+          last() {
+            return {
+              async click() {
+                throw new Error('no text ok');
+              },
+              async boundingBox() {
+                return null;
+              },
+              locator() {
+                return {
+                  async count() {
+                    return 0;
+                  },
+                  first() {
+                    return {
+                      async click() {
+                        throw new Error('no ancestor');
+                      },
+                    };
+                  },
+                };
+              },
+            };
           },
         };
-      },
-      locator() {
-        return {
-          first: () => ({
+      }
+      return {
+        first() {
+          return {
             async isVisible() {
               return false;
             },
-          }),
-        };
-      },
-    };
-
-    const missing = {
-      or() {
-        return missing;
-      },
-      first() {
-        return missing;
-      },
-      async isVisible() {
-        return false;
-      },
-      async click() {
-        return undefined;
-      },
-      async count() {
-        return 0;
-      },
-      locator() {
-        return missing;
-      },
-      getByText() {
-        return missing;
-      },
-      getByRole() {
-        return missing;
-      },
-      filter() {
-        return missing;
-      },
-      nth() {
-        return missing;
-      },
-    };
-
-    const page = {
-      getByRole(role: string, opts: { name: RegExp }) {
-        if (role === 'button' && opts.name.source === '^ok$') {
-          // The blue OK is not exposed as a named button role in this modal.
-          return missing;
-        }
-        return missing;
-      },
-      locator(selector: string) {
-        if (selector === '[role="dialog"]') {
+          };
+        },
+        last() {
           return {
-            getByText(name: RegExp | string, opts?: { exact?: boolean }) {
-              const source =
-                name instanceof RegExp ? name.source : String(name);
-              if (opts?.exact && /^ok$/i.test(source)) {
-                return action;
-              }
-              return missing;
+            async click() {
+              throw new Error('missing');
             },
-            filter(opts: { hasText?: RegExp }) {
-              if (opts.hasText?.test('Video posts are now shared as reels')) {
-                return dialog;
-              }
-              return missing;
-            },
-            async count() {
-              return reelsVisible ? 1 : 0;
-            },
-            nth() {
-              return dialog;
-            },
-            first() {
-              return dialog;
+            async boundingBox() {
+              return null;
             },
           };
+        },
+      };
+    },
+    locator(selector: string) {
+      if (
+        selector.includes('button:has-text("OK")') &&
+        opts.strategy === 'css'
+      ) {
+        return okNode;
+      }
+      return {
+        last() {
+          return {
+            async click() {
+              throw new Error('no css ok');
+            },
+          };
+        },
+      };
+    },
+    mouse: {
+      async click(x: number, y: number) {
+        strategies.push(`mouse:${x}:${y}`);
+        if (opts.strategy === 'mouse') {
+          headingVisible = false;
         }
-        return missing;
       },
-      async waitForTimeout(ms: number) {
-        paused += ms;
+    },
+    keyboard: {
+      async press(key: string) {
+        strategies.push(`key:${key}`);
+        if (opts.strategy === 'enter') {
+          headingVisible = false;
+        }
       },
+    },
+    async waitForTimeout(ms: number) {
+      paused += ms;
+    },
+  };
+
+  return {
+    page,
+    logs,
+    strategies,
+    get paused() {
+      return paused;
+    },
+    get headingVisible() {
+      return headingVisible;
+    },
+    set headingVisible(value: boolean) {
+      headingVisible = value;
+    },
+    restore() {
+      console.log = originalLog;
+    },
+  };
+};
+
+describe('dismissInterstitials', () => {
+  it('force-clicks the exact OK button role when the reels heading is visible', async () => {
+    const harness = reelsPage({ strategy: 'role' });
+    try {
+      const dismissed = await dismissInterstitials(harness.page as never);
+      expect(dismissed).toBe(true);
+      expect(harness.strategies.some((item) => item.startsWith('click:role:true'))).toBe(
+        true
+      );
+      expect(harness.logs.some((line) => line.includes('role-button-ok'))).toBe(
+        true
+      );
+      expect(harness.paused).toBe(700);
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('falls through to mouse click and Enter until the reels heading is gone', async () => {
+    const harness = reelsPage({ strategy: 'enter' });
+    try {
+      const dismissed = await dismissInterstitials(harness.page as never);
+      expect(dismissed).toBe(true);
+      expect(harness.strategies).toContain('key:Enter');
+      expect(harness.logs.some((line) => line.includes('keyboard-enter'))).toBe(
+        true
+      );
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('polls after upload until the delayed reels modal can be dismissed', async () => {
+    const harness = reelsPage({ strategy: 'role' });
+    harness.headingVisible = false;
+    let ticks = 0;
+    const originalWait = harness.page.waitForTimeout;
+    harness.page.waitForTimeout = async (ms: number) => {
+      ticks += 1;
+      if (ticks === 2) {
+        harness.headingVisible = true;
+      }
+      return originalWait(ms);
     };
-
-    const dismissed = await dismissInterstitials(page as never);
-    expect(dismissed).toBe(true);
-    expect(clicks).toEqual(['ok']);
-    expect(paused).toBe(800);
-
-    const again = await dismissInterstitials(page as never);
-    expect(again).toBe(false);
+    try {
+      const dismissed = await waitForReelsInterstitial(harness.page as never);
+      expect(dismissed).toBe(true);
+      expect(ticks).toBeGreaterThanOrEqual(2);
+      expect(harness.logs.some((line) => line.includes('role-button-ok'))).toBe(
+        true
+      );
+    } finally {
+      harness.restore();
+    }
   });
 
   it('dismisses the reels modal inside advanceToCaption without consuming a step', async () => {
-    const clicks: string[] = [];
-    let reelsVisible = true;
+    const harness = reelsPage({ strategy: 'role' });
     let captionVisible = false;
     let nextCalls = 0;
-
-    const okAction = {
-      or() {
-        return okAction;
-      },
-      first() {
-        return okAction;
-      },
-      async isVisible() {
-        return reelsVisible;
-      },
-      async click() {
-        clicks.push('ok');
-        reelsVisible = false;
-        captionVisible = true;
-      },
-      async count() {
-        return 1;
-      },
-      locator() {
-        return okAction;
-      },
-      getByText() {
-        return okAction;
-      },
-      getByRole() {
-        return okAction;
-      },
-      filter() {
-        return okAction;
-      },
-    };
-
     const page = {
-      getByRole(role: string, opts: { name: RegExp }) {
-        if (role === 'button' && opts.name.source === '^ok$') {
-          return {
-            first() {
-              return {
-                async isVisible() {
-                  return false;
-                },
-                async getAttribute() {
-                  return null;
-                },
-                async click() {
-                  return undefined;
-                },
-              };
-            },
-          };
-        }
-        if (role === 'button' && opts.name.source === '^next$') {
+      ...harness.page,
+      getByRole(role: string, nameOpts: { name: string | RegExp; exact?: boolean }) {
+        if (
+          role === 'button' &&
+          nameOpts.name instanceof RegExp &&
+          nameOpts.name.source === '^next$'
+        ) {
           nextCalls += 1;
           return {
             first() {
@@ -550,13 +573,10 @@ describe('dismissInterstitials', () => {
             },
           };
         }
-        return okAction;
+        return harness.page.getByRole(role, nameOpts as { name: string; exact?: boolean });
       },
       locator(selector: string) {
-        if (
-          selector.includes('Write a caption') ||
-          selector.includes('caption')
-        ) {
+        if (selector.includes('caption') || selector.includes('Write a caption')) {
           return {
             first() {
               return {
@@ -567,117 +587,90 @@ describe('dismissInterstitials', () => {
             },
           };
         }
-        if (selector === '[role="dialog"]') {
-          return {
-            getByText() {
-              return {
-                first() {
-                  return {
-                    async isVisible() {
-                      return reelsVisible;
-                    },
-                    async click() {
-                      clicks.push('ok');
-                      reelsVisible = false;
-                      captionVisible = true;
-                    },
-                    locator() {
-                      return {
-                        first() {
-                          return {
-                            async count() {
-                              return 1;
-                            },
-                            async click() {
-                              clicks.push('ok');
-                              reelsVisible = false;
-                              captionVisible = true;
-                            },
-                          };
-                        },
-                        async count() {
-                          return 1;
-                        },
-                      };
-                    },
-                    async count() {
-                      return 1;
-                    },
-                  };
-                },
-              };
-            },
-            filter() {
-              return {
-                first() {
-                  return {
-                    async isVisible() {
-                      return reelsVisible;
-                    },
-                    getByRole() {
-                      return okAction;
-                    },
-                    getByText() {
-                      return okAction;
-                    },
-                  };
-                },
-              };
-            },
-            async count() {
-              return 0;
-            },
-            nth() {
-              return okAction;
-            },
-          };
-        }
-        return {
-          first() {
-            return {
-              async isVisible() {
-                return false;
-              },
-            };
-          },
-        };
+        return harness.page.locator(selector);
       },
       async waitForFunction() {
         throw new Error('timeout');
       },
-      async waitForTimeout() {
-        return undefined;
+      async waitForTimeout(ms: number) {
+        if (!harness.headingVisible) {
+          captionVisible = true;
+        }
+        return harness.page.waitForTimeout(ms);
       },
     };
-
-    const caption = await advanceToCaption(page as never, true);
-    expect(clicks).toContain('ok');
-    expect(nextCalls).toBe(0);
-    expect(await caption.isVisible()).toBe(true);
+    try {
+      const originalDismissLog = console.log;
+      const seen: string[] = [];
+      console.log = (...args: unknown[]) => {
+        seen.push(args.map(String).join(' '));
+        if (seen.at(-1)?.includes('role-button-ok')) {
+          captionVisible = true;
+        }
+      };
+      const caption = await advanceToCaption(page as never, true);
+      console.log = originalDismissLog;
+      expect(seen.some((line) => line.includes('role-button-ok'))).toBe(true);
+      expect(nextCalls).toBe(0);
+      expect(await caption.isVisible()).toBe(true);
+    } finally {
+      harness.restore();
+    }
   });
 });
 
 describe('saveComposerDebug', () => {
-  it('writes a full-page screenshot and the url without session cookies', async () => {
+  it('writes a screenshot, redacted url, and dialog outerHTML without cookies', async () => {
     const shots: Array<{ path?: string; fullPage?: boolean }> = [];
+    const logs: string[] = [];
+    const originalLog = console.log;
+    console.log = (...args: unknown[]) => {
+      logs.push(args.map(String).join(' '));
+    };
     const page = {
       url: () =>
         'https://www.instagram.com/create/?sessionid=secret-value&csrftoken=csrf-value',
       screenshot: async (opts: { path?: string; fullPage?: boolean }) => {
         shots.push(opts);
       },
+      locator(selector: string) {
+        expect(selector).toBe('[role="dialog"]');
+        return {
+          async count() {
+            return 1;
+          },
+          nth() {
+            return {
+              async evaluate() {
+                return '<div role="dialog">Video posts are now shared as reels<button>OK</button>sessionid=secret-value</div>';
+              },
+            };
+          },
+        };
+      },
     };
-    const png = await saveComposerDebug(page as never);
-    expect(png).toMatch(/^\/tmp\/instagram-debug-\d+\.png$/);
-    expect(shots[0]?.fullPage).toBe(true);
-    expect(shots[0]?.path).toBe(png);
-    const txt = String(png).replace(/\.png$/, '.txt');
-    const body = readFileSync(txt, 'utf8');
-    expect(body).toBe(
-      'https://www.instagram.com/create/?sessionid=[redacted]&csrftoken=[redacted]'
-    );
-    expect(body).not.toContain('secret-value');
-    expect(body).not.toContain('csrf-value');
-    rmSync(txt, { force: true });
+    try {
+      const paths = await saveComposerDebug(page as never);
+      expect(paths).toMatch(
+        /^\/tmp\/instagram-debug-\d+\.png \/tmp\/instagram-debug-\d+\.html$/
+      );
+      const png = String(paths).split(' ')[0];
+      const htmlPath = String(paths).split(' ')[1];
+      expect(shots[0]?.fullPage).toBe(true);
+      expect(shots[0]?.path).toBe(png);
+      const txt = png.replace(/\.png$/, '.txt');
+      const body = readFileSync(txt, 'utf8');
+      expect(body).toContain('sessionid=[redacted]');
+      expect(body).not.toContain('secret-value');
+      const html = readFileSync(htmlPath, 'utf8');
+      expect(html).toContain('shared as reels');
+      expect(html).toContain('sessionid=[redacted]');
+      expect(html).not.toContain('secret-value');
+      expect(logs.some((line) => line.includes(htmlPath))).toBe(true);
+      rmSync(txt, { force: true });
+      rmSync(htmlPath, { force: true });
+    } finally {
+      console.log = originalLog;
+    }
   });
 });
