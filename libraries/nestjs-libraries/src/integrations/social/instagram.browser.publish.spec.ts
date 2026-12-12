@@ -3,6 +3,7 @@ import { readFileSync, rmSync } from 'fs';
 import {
   advanceToCaption,
   dismissInterstitials,
+  enableInstagramAiLabel,
   openComposer,
   postMenuItem,
   saveComposerDebug,
@@ -2049,6 +2050,317 @@ describe('advanceToCaption cover', () => {
       ).toBe(true);
     } finally {
       console.log = originalLog;
+    }
+  });
+});
+
+const aiLabelPage = (opts: {
+  advanced: boolean;
+  label: boolean;
+  toggle: boolean;
+  initiallyOn: boolean;
+  confirm?: boolean;
+}) => {
+  const logs: string[] = [];
+  const clicks: string[] = [];
+  const originalLog = console.log;
+  console.log = (...args: unknown[]) => {
+    logs.push(args.map(String).join(' '));
+  };
+  let expanded = false;
+  let checked = opts.initiallyOn;
+  let confirmVisible = false;
+
+  const toggleNode = {
+    first() {
+      return this;
+    },
+    or(other: unknown) {
+      return other || this;
+    },
+    async waitFor() {
+      if (!opts.toggle || !expanded) {
+        throw new Error('toggle missing');
+      }
+    },
+    async getAttribute(name: string) {
+      if (name === 'aria-checked') {
+        return checked ? 'true' : 'false';
+      }
+      return null;
+    },
+    async isChecked() {
+      return checked;
+    },
+    async click() {
+      clicks.push('toggle');
+      checked = true;
+      if (opts.confirm) {
+        confirmVisible = true;
+      }
+    },
+    async count() {
+      return opts.toggle && expanded ? 1 : 0;
+    },
+    locator() {
+      return this;
+    },
+  };
+
+  const labelNode = {
+    first() {
+      return this;
+    },
+    or() {
+      return this;
+    },
+    async isVisible() {
+      return opts.label && expanded;
+    },
+    locator(selector: string) {
+      if (selector.startsWith('xpath=ancestor')) {
+        return {
+          locator(inner: string) {
+            if (
+              inner.includes('checkbox') ||
+              inner.includes('role="switch"') ||
+              inner.includes("[role='switch']") ||
+              inner.includes('[role="switch"]')
+            ) {
+              return toggleNode;
+            }
+            return {
+              or(other: unknown) {
+                return other || toggleNode;
+              },
+              first() {
+                return toggleNode;
+              },
+            };
+          },
+          or(other: unknown) {
+            return other || this;
+          },
+        };
+      }
+      return toggleNode;
+    },
+  };
+
+  const advancedNode = {
+    first() {
+      return this;
+    },
+    or() {
+      return this;
+    },
+    async isVisible() {
+      return opts.advanced;
+    },
+    async click() {
+      clicks.push('advanced');
+      expanded = !expanded;
+    },
+  };
+
+  const confirmNode = {
+    first() {
+      return this;
+    },
+    or() {
+      return this;
+    },
+    async isVisible() {
+      return confirmVisible;
+    },
+    async click() {
+      clicks.push('confirm');
+      confirmVisible = false;
+    },
+  };
+
+  const page = {
+    getByRole(role: string, nameOpts: { name: string | RegExp }) {
+      const source =
+        nameOpts.name instanceof RegExp
+          ? nameOpts.name.source
+          : String(nameOpts.name);
+      if (role === 'button' && /advanced settings/i.test(source)) {
+        return advancedNode;
+      }
+      if (role === 'button' && /OK|Continue|Got it/i.test(source)) {
+        return confirmNode;
+      }
+      return {
+        first() {
+          return {
+            async isVisible() {
+              return false;
+            },
+          };
+        },
+        or() {
+          return this.first();
+        },
+      };
+    },
+    getByText(text: string | RegExp) {
+      const source = text instanceof RegExp ? text.source : text;
+      if (/advanced settings/i.test(source)) {
+        return advancedNode;
+      }
+      if (/AI label|Add AI label|Label as AI|AI info/i.test(source)) {
+        return labelNode;
+      }
+      if (/OK|Continue|Got it/i.test(source)) {
+        return confirmNode;
+      }
+      return {
+        first() {
+          return {
+            async isVisible() {
+              return false;
+            },
+          };
+        },
+        or() {
+          return this.first();
+        },
+      };
+    },
+    locator(selector: string) {
+      if (selector === '[role="dialog"]') {
+        return {
+          async count() {
+            return 1;
+          },
+          nth() {
+            return {
+              async evaluate() {
+                return '<div role="dialog">Advanced settings AI label</div>';
+              },
+            };
+          },
+        };
+      }
+      return {
+        first() {
+          return {
+            async isVisible() {
+              return false;
+            },
+          };
+        },
+      };
+    },
+    async waitForTimeout() {
+      return undefined;
+    },
+    async screenshot() {
+      return undefined;
+    },
+    url: () => 'https://www.instagram.com/',
+  };
+
+  return {
+    page,
+    logs,
+    clicks,
+    get checked() {
+      return checked;
+    },
+    restore() {
+      console.log = originalLog;
+    },
+  };
+};
+
+describe('enableInstagramAiLabel', () => {
+  it('turns the AI switch on when it was off', async () => {
+    const harness = aiLabelPage({
+      advanced: true,
+      label: true,
+      toggle: true,
+      initiallyOn: false,
+    });
+    try {
+      await expect(
+        enableInstagramAiLabel(harness.page as never)
+      ).resolves.toBe(true);
+      expect(harness.clicks.filter((item) => item === 'toggle')).toHaveLength(
+        1
+      );
+      expect(harness.checked).toBe(true);
+      expect(
+        harness.logs.some((line) => line.includes('Instagram AI label on'))
+      ).toBe(true);
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('does not click the switch when it is already on', async () => {
+    const harness = aiLabelPage({
+      advanced: true,
+      label: true,
+      toggle: true,
+      initiallyOn: true,
+    });
+    try {
+      await expect(
+        enableInstagramAiLabel(harness.page as never)
+      ).resolves.toBe(true);
+      expect(harness.clicks).not.toContain('toggle');
+      expect(
+        harness.logs.some((line) => line.includes('Instagram AI label on'))
+      ).toBe(true);
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('confirms an OK dialog after turning the switch on', async () => {
+    const harness = aiLabelPage({
+      advanced: true,
+      label: true,
+      toggle: true,
+      initiallyOn: false,
+      confirm: true,
+    });
+    try {
+      await expect(
+        enableInstagramAiLabel(harness.page as never)
+      ).resolves.toBe(true);
+      expect(harness.clicks).toContain('confirm');
+      expect(
+        harness.logs.some((line) => line.includes('Instagram AI label on'))
+      ).toBe(true);
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('logs and dumps debug when the AI control is missing', async () => {
+    const harness = aiLabelPage({
+      advanced: true,
+      label: false,
+      toggle: false,
+      initiallyOn: false,
+    });
+    try {
+      await expect(
+        enableInstagramAiLabel(harness.page as never)
+      ).resolves.toBe(false);
+      expect(
+        harness.logs.some((line) =>
+          line.includes('Instagram AI label not found')
+        )
+      ).toBe(true);
+      expect(
+        harness.logs.some((line) => line.includes('Instagram composer debug'))
+      ).toBe(true);
+    } finally {
+      harness.restore();
     }
   });
 });

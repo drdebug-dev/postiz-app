@@ -63,6 +63,14 @@ export const instagramBrowserUserAgent = () =>
 export const instagramBrowserHeadless = () =>
   process.env.INSTAGRAM_BROWSER_HEADLESS !== 'false';
 
+// Default on (AI-generated posts). Per-post settings.aiLabel=false turns it off.
+export const instagramAiLabelEnabled = (settings?: { aiLabel?: boolean }) => {
+  if (settings?.aiLabel === false) {
+    return false;
+  }
+  return process.env.INSTAGRAM_AI_LABEL !== 'false';
+};
+
 const isInstagramHost = (domain: string) => {
   const host = domain.replace(/^\./, '').toLowerCase();
   return host === 'instagram.com' || host.endsWith('.instagram.com');

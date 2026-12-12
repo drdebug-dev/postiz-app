@@ -3,6 +3,7 @@ import {
   INSTAGRAM_RATE_LIMITED,
   INSTAGRAM_SESSION_EXPIRED,
   INSTAGRAM_TWO_FACTOR,
+  instagramAiLabelEnabled,
   instagramApiFailure,
   instagramRateLimited,
   instagramRelease,
@@ -151,6 +152,33 @@ describe('parseInstagramSession', () => {
     expect('error' in username && username.error).toEqual(
       expect.stringContaining('numeric')
     );
+  });
+});
+
+describe('instagramAiLabelEnabled', () => {
+  const original = process.env.INSTAGRAM_AI_LABEL;
+
+  afterEach(() => {
+    if (original === undefined) {
+      delete process.env.INSTAGRAM_AI_LABEL;
+    } else {
+      process.env.INSTAGRAM_AI_LABEL = original;
+    }
+  });
+
+  it('defaults to true when the env var is unset', () => {
+    delete process.env.INSTAGRAM_AI_LABEL;
+    expect(instagramAiLabelEnabled()).toBe(true);
+  });
+
+  it('disables when INSTAGRAM_AI_LABEL is false', () => {
+    process.env.INSTAGRAM_AI_LABEL = 'false';
+    expect(instagramAiLabelEnabled()).toBe(false);
+  });
+
+  it('disables when settings.aiLabel is false even if env defaults on', () => {
+    delete process.env.INSTAGRAM_AI_LABEL;
+    expect(instagramAiLabelEnabled({ aiLabel: false })).toBe(false);
   });
 });
 

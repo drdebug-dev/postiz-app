@@ -24,6 +24,7 @@ import {
 import {
   INSTAGRAM_SESSION_EXPIRED,
   InstagramSession,
+  instagramAiLabelEnabled,
   parseInstagramSession,
 } from '@gitroom/nestjs-libraries/integrations/social/instagram.browser.session';
 import {
@@ -257,6 +258,9 @@ export class InstagramBrowserProvider
         video,
         username: integration.profile || '',
         coverPath,
+        aiLabel: instagramAiLabelEnabled(
+          post.settings as { aiLabel?: boolean } | undefined
+        ),
       });
       return [
         {

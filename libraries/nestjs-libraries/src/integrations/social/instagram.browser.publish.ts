@@ -982,13 +982,122 @@ const configureRelease = async (
   return instagramRelease(body, response.url());
 };
 
+const advancedSettingsControl = (page: Page) =>
+  page
+    .getByRole('button', { name: /advanced settings/i })
+    .or(page.getByText(/advanced settings/i))
+    .first();
+
+const aiLabelText = (page: Page) =>
+  page.getByText(/AI label|Add AI label|Label as AI|AI info/i).first();
+
+const aiLabelRow = (label: Locator) =>
+  label.locator(
+    'xpath=ancestor::*[self::label or self::div or self::section or @role="group" or @role="listitem"][1]'
+  );
+
+const aiLabelToggleNear = (label: Locator) => {
+  const row = aiLabelRow(label);
+  return row
+    .locator('input[type="checkbox"]')
+    .or(row.locator('[role="switch"]'))
+    .first();
+};
+
+const toggleIsOn = async (toggle: Locator) => {
+  const aria = await toggle.getAttribute('aria-checked').catch(() => null);
+  if (aria === 'true') {
+    return true;
+  }
+  if (aria === 'false') {
+    return false;
+  }
+  return toggle.isChecked().catch(() => false);
+};
+
+const confirmAiLabelDialog = async (page: Page) => {
+  const confirm = page
+    .getByRole('button', { name: /^(OK|Continue|Got it)$/i })
+    .or(page.getByText(/^(OK|Continue|Got it)$/i))
+    .first();
+  if (await confirm.isVisible().catch(() => false)) {
+    await confirm.click({ timeout: 5000 }).catch(() => undefined);
+    await page.waitForTimeout(400);
+  }
+};
+
+// Best-effort "AI info" label on the caption step. Never throws.
+export const enableInstagramAiLabel = async (page: Page) => {
+  try {
+    const advanced = advancedSettingsControl(page);
+    if (!(await advanced.isVisible().catch(() => false))) {
+      console.log('Instagram AI label not found');
+      await saveComposerDebug(page);
+      return false;
+    }
+    await advanced.click({ timeout: 5000 }).catch(() => undefined);
+    await page.waitForTimeout(500);
+
+    const label = aiLabelText(page);
+    if (!(await label.isVisible().catch(() => false))) {
+      console.log('Instagram AI label not found');
+      await saveComposerDebug(page);
+      await advanced.click({ timeout: 3000 }).catch(() => undefined);
+      return false;
+    }
+
+    const toggle = aiLabelToggleNear(label);
+    const toggleReady = await toggle
+      .waitFor({ state: 'attached', timeout: 3000 })
+      .then(() => true)
+      .catch(() => false);
+    if (!toggleReady) {
+      console.log('Instagram AI label not found');
+      await saveComposerDebug(page);
+      await advanced.click({ timeout: 3000 }).catch(() => undefined);
+      return false;
+    }
+
+    if (await toggleIsOn(toggle)) {
+      console.log('Instagram AI label on');
+      await advanced.click({ timeout: 3000 }).catch(() => undefined);
+      return true;
+    }
+
+    await toggle.click({ timeout: 5000 });
+    await confirmAiLabelDialog(page);
+    await page.waitForTimeout(400);
+
+    if (await toggleIsOn(toggle)) {
+      console.log('Instagram AI label on');
+      await advanced.click({ timeout: 3000 }).catch(() => undefined);
+      return true;
+    }
+
+    console.log('Instagram AI label not found');
+    await saveComposerDebug(page);
+    await advanced.click({ timeout: 3000 }).catch(() => undefined);
+    return false;
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    console.log(
+      `Instagram AI label not found: ${reason
+        .replace(/sessionid=[^;\s]+/gi, 'sessionid=[redacted]')
+        .slice(0, 200)}`
+    );
+    await saveComposerDebug(page);
+    return false;
+  }
+};
+
 const publishInPage = async (
   page: Page,
   files: string[],
   caption: string,
   video: boolean,
   username: string,
-  coverPath?: string
+  coverPath?: string,
+  aiLabel?: boolean
 ) => {
   await dismissBanners(page);
   await assertLoggedIn(page);
@@ -1005,6 +1114,10 @@ const publishInPage = async (
     } catch {
       await page.keyboard.insertText(caption);
     }
+  }
+  if (aiLabel) {
+    setHeartbeatDetails('instagram-browser: AI label');
+    await enableInstagramAiLabel(page);
   }
   const share =
     (await enabledButton(page, /^share$/i, video ? 120_000 : 45_000)) ||
@@ -1200,6 +1313,7 @@ export const publishInstagramBrowserPost = (input: {
   video: boolean;
   username: string;
   coverPath?: string;
+  aiLabel?: boolean;
 }) =>
   withBrowserLock(async () => {
     let browser: Browser | undefined;
@@ -1228,7 +1342,8 @@ export const publishInstagramBrowserPost = (input: {
         input.caption,
         input.video,
         input.username,
-        input.coverPath
+        input.coverPath,
+        input.aiLabel
       );
     } catch (err) {
       const debugPath =
