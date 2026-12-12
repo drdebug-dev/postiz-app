@@ -280,19 +280,46 @@ const createTrigger = (page: Page) =>
     .or(page.locator('[aria-label="New post" i], [aria-label="Create" i]'))
     .first();
 
-const postMenuItem = (page: Page) =>
-  page
-    .getByRole('link', { name: /^post$/i })
-    .or(page.getByRole('button', { name: /^post$/i }))
-    .or(page.getByRole('menuitem', { name: /^post$/i }))
-    .or(
-      page
-        .locator('[role="menu"] span, [role="dialog"] span')
-        .filter({ hasText: /^Post$/ })
-    )
+// Instagram's Create control expands an inline sidebar list (Post / Live video /
+// Ad). That list is not role=menu, and the Post row's accessible name often
+// includes the trailing icon ("Post Post"), so /^post$/ never matches.
+export const postMenuItem = (page: Page) => {
+  const byRole = page
+    .getByRole('link', { name: /^post\b/i })
+    .or(page.getByRole('button', { name: /^post\b/i }))
+    .or(page.getByRole('menuitem', { name: /^post\b/i }));
+  const byNavText = page
+    .locator('nav, [role="navigation"], aside')
+    .getByText('Post', { exact: true });
+  const byCreateHref = page.locator(
+    'a[href*="/create/"], [aria-label^="Post" i]'
+  );
+  const byLiveNeighbor = page
+    .locator('div')
+    .filter({ has: page.getByText(/live video/i) })
+    .getByText('Post', { exact: true });
+  return byRole
+    .or(byNavText)
+    .or(byCreateHref)
+    .or(byLiveNeighbor)
+    .and(page.locator(':visible'))
     .first();
+};
+
+const clickPostMenuItem = async (item: Locator) => {
+  const clickable = item.locator(
+    'xpath=ancestor-or-self::*[self::a or @role="link" or @role="button" or @role="menuitem" or (@tabindex and number(@tabindex) >= 0)][1]'
+  );
+  if ((await clickable.count().catch(() => 0)) > 0) {
+    await clickable.first().click({ timeout: 5000 });
+    return;
+  }
+  await item.click({ timeout: 5000 });
+};
 
 const fileInput = (page: Page) => page.locator('input[type="file"]').first();
+
+const MENU_WAIT_MS = 8000;
 
 const firstComposerStep = (input: Locator, menuItem: Locator) =>
   new Promise<'file' | 'menu' | undefined>((resolve) => {
@@ -314,11 +341,11 @@ const firstComposerStep = (input: Locator, menuItem: Locator) =>
       }
     };
     input
-      .waitFor({ state: 'attached', timeout: 5000 })
+      .waitFor({ state: 'attached', timeout: MENU_WAIT_MS })
       .then(() => done('file'))
       .catch(() => done(undefined));
     menuItem
-      .waitFor({ state: 'visible', timeout: 5000 })
+      .waitFor({ state: 'visible', timeout: MENU_WAIT_MS })
       .then(() => done('menu'))
       .catch(() => done(undefined));
   });
@@ -340,7 +367,7 @@ export const openComposer = async (page: Page): Promise<ComposerFileInput> => {
       .then(() => true)
       .catch(() => false);
     if (!attached) {
-      await menuItem.click({ timeout: 5000 });
+      await clickPostMenuItem(menuItem);
     }
   }
   try {
