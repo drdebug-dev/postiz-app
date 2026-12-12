@@ -632,10 +632,133 @@ export const selectCropAspect = async (page: Page) => {
   return chosen;
 };
 
-export const advanceToCaption = async (page: Page, video: boolean) => {
+const coverSectionLabel = (page: Page) =>
+  page
+    .getByText(/cover photo|^cover$/i)
+    .or(page.getByRole('heading', { name: /cover photo|^cover$/i }))
+    .first();
+
+export const coverSectionVisible = async (page: Page) =>
+  coverSectionLabel(page)
+    .isVisible()
+    .catch(() => false);
+
+// Nearest block around the Cover label so we do not hit the Create media input
+// (that control often accepts image/* as well as video).
+const coverSectionRoot = (page: Page) =>
+  coverSectionLabel(page).locator(
+    'xpath=ancestor::*[self::section or @role="group" or @role="dialog" or self::div][1]'
+  );
+
+const coverImageInput = (page: Page) =>
+  coverSectionRoot(page)
+    .locator('input[type="file"][accept*="image"]')
+    .first();
+
+const coverSelectFromComputer = (page: Page) =>
+  coverSectionRoot(page)
+    .getByRole('button', { name: /select from computer/i })
+    .or(page.getByRole('button', { name: /select from computer/i }))
+    .or(coverSectionRoot(page).getByText(/select from computer/i))
+    .or(page.getByText(/select from computer/i))
+    .first();
+
+const coverPreviewSignature = async (page: Page) =>
+  page
+    .evaluate(() => {
+      const dialog =
+        document.querySelector('[role="dialog"]') || document.body;
+      const images = Array.from(dialog.querySelectorAll('img')).map(
+        (img) =>
+          `${(img as HTMLImageElement).currentSrc || img.src || ''}|${
+            (img as HTMLImageElement).naturalWidth
+          }x${(img as HTMLImageElement).naturalHeight}`
+      );
+      return images.join(';');
+    })
+    .catch(() => '');
+
+const waitForCoverPreview = async (page: Page, before: string) => {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    const after = await coverPreviewSignature(page);
+    if (after && after !== before) {
+      return true;
+    }
+    await page.waitForTimeout(400);
+  }
+  return false;
+};
+
+// Best-effort custom cover on the Edit step. Never throws; missing UI skips.
+export const uploadVideoCover = async (page: Page, coverPath: string) => {
+  if (!coverPath) {
+    console.log('Instagram cover skipped: no cover');
+    return false;
+  }
+  if (!(await coverSectionVisible(page))) {
+    console.log('Instagram cover skipped: cover section not found');
+    return false;
+  }
+
+  const before = await coverPreviewSignature(page);
+  try {
+    const input = coverImageInput(page);
+    const inputReady = await input
+      .waitFor({ state: 'attached', timeout: 2000 })
+      .then(() => true)
+      .catch(() => false);
+    if (inputReady) {
+      await input.setInputFiles(coverPath);
+    } else {
+      const select = coverSelectFromComputer(page);
+      if (!(await select.isVisible().catch(() => false))) {
+        console.log('Instagram cover skipped: no file input');
+        await saveComposerDebug(page);
+        return false;
+      }
+      const chooserPromise = page
+        .waitForEvent('filechooser', { timeout: 10000 })
+        .catch(() => undefined);
+      await select.click({ timeout: 5000 });
+      const chooser = await chooserPromise;
+      if (!chooser) {
+        console.log('Instagram cover skipped: file chooser missing');
+        await saveComposerDebug(page);
+        return false;
+      }
+      await chooser.setFiles(coverPath);
+    }
+
+    const updated = await waitForCoverPreview(page, before);
+    if (!updated) {
+      console.log('Instagram cover skipped: preview did not update');
+      await saveComposerDebug(page);
+      return false;
+    }
+    console.log('Instagram cover uploaded');
+    return true;
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    console.log(
+      `Instagram cover skipped: ${reason
+        .replace(/sessionid=[^;\s]+/gi, 'sessionid=[redacted]')
+        .slice(0, 200)}`
+    );
+    await saveComposerDebug(page);
+    return false;
+  }
+};
+
+export const advanceToCaption = async (
+  page: Page,
+  video: boolean,
+  coverPath?: string
+) => {
   setHeartbeatDetails('instagram-browser: composer steps');
   const stepTimeout = video ? 120_000 : 45_000;
   let cropTried = false;
+  let coverTried = false;
   for (let step = 0; step < 6; ) {
     if (await dismissInterstitials(page)) {
       // Interstitials are not composer steps; keep the same budget.
@@ -643,11 +766,22 @@ export const advanceToCaption = async (page: Page, video: boolean) => {
     }
     const caption = captionBox(page);
     if (await caption.isVisible().catch(() => false)) {
+      if (video && coverPath && !coverTried) {
+        console.log('Instagram cover skipped: cover section not found');
+      }
       return caption;
     }
     if (!cropTried) {
       cropTried = true;
       await selectCropAspect(page);
+    }
+    if (video && !coverTried && cropTried && (await coverSectionVisible(page))) {
+      coverTried = true;
+      if (coverPath) {
+        await uploadVideoCover(page, coverPath);
+      } else {
+        console.log('Instagram cover skipped: no cover');
+      }
     }
     const next = await enabledButton(page, /^next$/i, stepTimeout);
     if (!next) {
@@ -660,6 +794,9 @@ export const advanceToCaption = async (page: Page, video: boolean) => {
   }
   const caption = captionBox(page);
   if (await caption.isVisible().catch(() => false)) {
+    if (video && coverPath && !coverTried) {
+      console.log('Instagram cover skipped: cover section not found');
+    }
     return caption;
   }
   throw composerError(
@@ -850,7 +987,8 @@ const publishInPage = async (
   files: string[],
   caption: string,
   video: boolean,
-  username: string
+  username: string,
+  coverPath?: string
 ) => {
   await dismissBanners(page);
   await assertLoggedIn(page);
@@ -858,7 +996,7 @@ const publishInPage = async (
   setHeartbeatDetails('instagram-browser: upload media');
   await input.setInputFiles(files);
   await waitForReelsInterstitial(page);
-  const box = await advanceToCaption(page, video);
+  const box = await advanceToCaption(page, video, coverPath);
   if (caption.trim()) {
     setHeartbeatDetails('instagram-browser: caption');
     await box.click({ timeout: 15000 });
@@ -1061,6 +1199,7 @@ export const publishInstagramBrowserPost = (input: {
   files: string[];
   video: boolean;
   username: string;
+  coverPath?: string;
 }) =>
   withBrowserLock(async () => {
     let browser: Browser | undefined;
@@ -1088,7 +1227,8 @@ export const publishInstagramBrowserPost = (input: {
         input.files,
         input.caption,
         input.video,
-        input.username
+        input.username,
+        input.coverPath
       );
     } catch (err) {
       const debugPath =

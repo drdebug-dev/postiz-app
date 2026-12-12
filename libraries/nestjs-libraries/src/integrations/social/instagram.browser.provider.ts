@@ -231,12 +231,32 @@ export class InstagramBrowserProvider
       for (const item of media) {
         files.push(await this.materialize(item.path, temporary));
       }
+      const video = media.some((item) => isVideo(item.path));
+      let coverPath: string | undefined;
+      if (video) {
+        const coverSource =
+          media.find((item) => isVideo(item.path) && item.thumbnail)?.thumbnail ||
+          media.find((item) => item.thumbnail)?.thumbnail;
+        if (coverSource) {
+          try {
+            coverPath = await this.materialize(coverSource, temporary);
+          } catch (err) {
+            const reason = err instanceof Error ? err.message : String(err);
+            console.log(
+              `Instagram cover skipped: ${reason
+                .replace(/sessionid=[^;\s]+/gi, 'sessionid=[redacted]')
+                .slice(0, 200)}`
+            );
+          }
+        }
+      }
       const published = await publishInstagramBrowserPost({
         session,
         caption: (post.message || '').slice(0, 2200),
         files,
-        video: media.some((item) => isVideo(item.path)),
+        video,
         username: integration.profile || '',
+        coverPath,
       });
       return [
         {

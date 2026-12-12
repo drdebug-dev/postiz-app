@@ -7,6 +7,7 @@ import {
   postMenuItem,
   saveComposerDebug,
   selectCropAspect,
+  uploadVideoCover,
   waitForReelsInterstitial,
   waitForShareOutcome,
 } from './instagram.browser.publish';
@@ -1084,6 +1085,9 @@ describe('advanceToCaption crop', () => {
               },
             };
           },
+          or() {
+            return this.first();
+          },
         };
       },
       getByRole(role: string, nameOpts: { name: string | RegExp }) {
@@ -1217,6 +1221,831 @@ describe('advanceToCaption crop', () => {
       expect(order).toContain('Original');
       expect(
         logs.some((line) => line.includes('Instagram crop set to Original'))
+      ).toBe(true);
+    } finally {
+      console.log = originalLog;
+    }
+  });
+});
+
+const coverPage = (opts: {
+  section: boolean;
+  mode: 'input' | 'chooser' | 'missing-input' | 'preview-stuck';
+}) => {
+  const logs: string[] = [];
+  const uploaded: string[] = [];
+  const originalLog = console.log;
+  console.log = (...args: unknown[]) => {
+    logs.push(args.map(String).join(' '));
+  };
+  let preview = 'before';
+  let previewTicks = 0;
+
+  const chain = (label: string): any => {
+    const node: any = {
+      or(other: unknown) {
+        return other || node;
+      },
+      and() {
+        return node;
+      },
+      first() {
+        return node;
+      },
+      last() {
+        return node;
+      },
+      locator(selector: string) {
+        if (selector.includes('input[type="file"][accept*="image"]')) {
+          return chain('cover-input');
+        }
+        if (selector.startsWith('xpath=ancestor')) {
+          return chain('cover-root');
+        }
+        if (selector.includes('[role="dialog"]')) {
+          return chain('dialog');
+        }
+        return chain(label);
+      },
+      getByRole(role: string, nameOpts: { name: string | RegExp }) {
+        const source =
+          nameOpts.name instanceof RegExp
+            ? nameOpts.name.source
+            : String(nameOpts.name);
+        if (/select from computer/i.test(source)) {
+          return chain('select');
+        }
+        if (/cover photo|^cover$/i.test(source)) {
+          return chain('cover-label');
+        }
+        return chain('other-role');
+      },
+      getByText(text: string | RegExp) {
+        const source = text instanceof RegExp ? text.source : text;
+        if (/select from computer/i.test(source)) {
+          return chain('select');
+        }
+        if (/cover photo|^cover$/i.test(source)) {
+          return chain('cover-label');
+        }
+        return chain('other-text');
+      },
+      async isVisible() {
+        if (label === 'cover-label') {
+          return opts.section;
+        }
+        if (label === 'select') {
+          return opts.mode === 'chooser' || opts.mode === 'preview-stuck';
+        }
+        return false;
+      },
+      async waitFor(waitOpts?: { state?: string; timeout?: number }) {
+        if (label === 'cover-input') {
+          if (opts.mode === 'input' || opts.mode === 'preview-stuck') {
+            return;
+          }
+          throw new Error('cover input missing');
+        }
+        if (waitOpts?.timeout && waitOpts.timeout < 100) {
+          throw new Error('timeout');
+        }
+      },
+      async setInputFiles(files: string | string[]) {
+        uploaded.push(...(Array.isArray(files) ? files : [files]));
+        if (opts.mode !== 'preview-stuck') {
+          preview = 'after';
+        }
+      },
+      async click() {
+        if (label === 'select' && opts.mode === 'chooser') {
+          preview = 'after';
+        }
+      },
+      async count() {
+        return 0;
+      },
+      nth() {
+        return {
+          async evaluate() {
+            return '<div role="dialog">cover</div>';
+          },
+        };
+      },
+    };
+    return node;
+  };
+
+  const page = {
+    getByText(text: string | RegExp) {
+      const source = text instanceof RegExp ? text.source : text;
+      if (/cover photo|^cover$/i.test(source)) {
+        return chain('cover-label');
+      }
+      if (/select from computer/i.test(source)) {
+        return chain('select');
+      }
+      return chain('other-text');
+    },
+    getByRole(role: string, nameOpts: { name: string | RegExp }) {
+      const source =
+        nameOpts.name instanceof RegExp
+          ? nameOpts.name.source
+          : String(nameOpts.name);
+      if (/cover photo|^cover$/i.test(source)) {
+        return chain('cover-label');
+      }
+      if (/select from computer/i.test(source)) {
+        return chain('select');
+      }
+      return chain('other-role');
+    },
+    locator(selector: string) {
+      if (selector.includes('input[type="file"][accept*="image"]')) {
+        return chain('cover-input');
+      }
+      if (selector.includes('[role="dialog"]')) {
+        return chain('dialog');
+      }
+      return chain('other');
+    },
+    async waitForEvent(event: string) {
+      if (event !== 'filechooser') {
+        throw new Error(`unexpected ${event}`);
+      }
+      if (opts.mode !== 'chooser') {
+        throw new Error('no chooser');
+      }
+      return {
+        async setFiles(files: string | string[]) {
+          uploaded.push(...(Array.isArray(files) ? files : [files]));
+          preview = 'after';
+        },
+      };
+    },
+    async evaluate() {
+      return preview;
+    },
+    async waitForTimeout() {
+      previewTicks += 1;
+      if (opts.mode === 'preview-stuck' && previewTicks > 30) {
+        return;
+      }
+    },
+    async screenshot() {
+      return undefined;
+    },
+    url: () => 'https://www.instagram.com/',
+  };
+
+  return {
+    page,
+    logs,
+    uploaded,
+    restore() {
+      console.log = originalLog;
+    },
+  };
+};
+
+describe('uploadVideoCover', () => {
+  it('uploads via an image file input in the cover section', async () => {
+    const harness = coverPage({ section: true, mode: 'input' });
+    try {
+      await expect(
+        uploadVideoCover(harness.page as never, '/tmp/cover.jpg')
+      ).resolves.toBe(true);
+      expect(harness.uploaded).toEqual(['/tmp/cover.jpg']);
+      expect(
+        harness.logs.some((line) => line.includes('Instagram cover uploaded'))
+      ).toBe(true);
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('uploads via Select from computer and filechooser', async () => {
+    const harness = coverPage({ section: true, mode: 'chooser' });
+    try {
+      await expect(
+        uploadVideoCover(harness.page as never, '/tmp/cover.png')
+      ).resolves.toBe(true);
+      expect(harness.uploaded).toEqual(['/tmp/cover.png']);
+      expect(
+        harness.logs.some((line) => line.includes('Instagram cover uploaded'))
+      ).toBe(true);
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('skips when the cover section is missing', async () => {
+    const harness = coverPage({ section: false, mode: 'input' });
+    try {
+      await expect(
+        uploadVideoCover(harness.page as never, '/tmp/cover.jpg')
+      ).resolves.toBe(false);
+      expect(harness.uploaded).toEqual([]);
+      expect(
+        harness.logs.some((line) =>
+          line.includes('Instagram cover skipped: cover section not found')
+        )
+      ).toBe(true);
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('skips when there is no cover path', async () => {
+    const harness = coverPage({ section: true, mode: 'input' });
+    try {
+      await expect(uploadVideoCover(harness.page as never, '')).resolves.toBe(
+        false
+      );
+      expect(
+        harness.logs.some((line) =>
+          line.includes('Instagram cover skipped: no cover')
+        )
+      ).toBe(true);
+    } finally {
+      harness.restore();
+    }
+  });
+});
+
+describe('advanceToCaption cover', () => {
+  it('uploads cover after crop and before Next when Cover UI is present', async () => {
+    const order: string[] = [];
+    let captionVisible = false;
+    let nextClicks = 0;
+    let coverVisible = false;
+    let preview = 'before';
+    const logs: string[] = [];
+    const originalLog = console.log;
+    console.log = (...args: unknown[]) => {
+      logs.push(args.map(String).join(' '));
+    };
+
+    const page = {
+      getByText(text: string | RegExp) {
+        const source = text instanceof RegExp ? text.source : text;
+        if (/cover photo|^cover$/i.test(source)) {
+          return {
+            or() {
+              return this;
+            },
+            first() {
+              return {
+                async isVisible() {
+                  return coverVisible;
+                },
+                locator() {
+                  return {
+                    or(other: unknown) {
+                      return other;
+                    },
+                    getByRole() {
+                      return {
+                        or() {
+                          return {
+                            or() {
+                              return {
+                                or() {
+                                  return {
+                                    first() {
+                                      return {
+                                        async isVisible() {
+                                          return false;
+                                        },
+                                      };
+                                    },
+                                  };
+                                },
+                              };
+                            },
+                          };
+                        },
+                        first() {
+                          return {
+                            async isVisible() {
+                              return false;
+                            },
+                          };
+                        },
+                      };
+                    },
+                    locator(selector: string) {
+                      if (selector.includes('accept*="image"')) {
+                        return {
+                          or() {
+                            return {
+                              first() {
+                                return {
+                                  async waitFor() {
+                                    return undefined;
+                                  },
+                                  async setInputFiles(path: string) {
+                                    order.push('cover');
+                                    preview = `after:${path}`;
+                                  },
+                                };
+                              },
+                            };
+                          },
+                          first() {
+                            return {
+                              async waitFor() {
+                                return undefined;
+                              },
+                              async setInputFiles(path: string) {
+                                order.push('cover');
+                                preview = `after:${path}`;
+                              },
+                            };
+                          },
+                        };
+                      }
+                      return {
+                        or(other: unknown) {
+                          return other;
+                        },
+                        first() {
+                          return {
+                            async isVisible() {
+                              return false;
+                            },
+                          };
+                        },
+                      };
+                    },
+                    getByText() {
+                      return {
+                        or() {
+                          return {
+                            first() {
+                              return {
+                                async isVisible() {
+                                  return false;
+                                },
+                              };
+                            },
+                          };
+                        },
+                        first() {
+                          return {
+                            async isVisible() {
+                              return false;
+                            },
+                          };
+                        },
+                      };
+                    },
+                  };
+                },
+              };
+            },
+          };
+        }
+        return {
+          first() {
+            return {
+              async isVisible() {
+                return false;
+              },
+            };
+          },
+          or() {
+            return {
+              first() {
+                return {
+                  async isVisible() {
+                    return false;
+                  },
+                };
+              },
+            };
+          },
+        };
+      },
+      getByRole(role: string, nameOpts: { name: string | RegExp }) {
+        const name = nameOpts.name;
+        if (
+          role === 'heading' &&
+          name instanceof RegExp &&
+          /cover photo|^cover$/i.test(name.source)
+        ) {
+          return {
+            first() {
+              return {
+                async isVisible() {
+                  return coverVisible;
+                },
+              };
+            },
+          };
+        }
+        if (
+          role === 'button' &&
+          name instanceof RegExp &&
+          /select crop/i.test(name.source)
+        ) {
+          return {
+            first() {
+              return {
+                async isVisible() {
+                  return !coverVisible && !captionVisible;
+                },
+                async click() {
+                  order.push('crop');
+                },
+              };
+            },
+          };
+        }
+        if (
+          role === 'button' &&
+          name instanceof RegExp &&
+          name.source === '^Original'
+        ) {
+          return {
+            first() {
+              return {
+                async isVisible() {
+                  return order.includes('crop') && !coverVisible;
+                },
+                async click() {
+                  order.push('Original');
+                },
+              };
+            },
+          };
+        }
+        if (
+          role === 'button' &&
+          name instanceof RegExp &&
+          name.source === '^next$'
+        ) {
+          return {
+            first() {
+              return {
+                async isVisible() {
+                  return !captionVisible;
+                },
+                async click() {
+                  order.push('next');
+                  nextClicks += 1;
+                  if (nextClicks === 1) {
+                    coverVisible = true;
+                  } else {
+                    coverVisible = false;
+                    captionVisible = true;
+                  }
+                },
+              };
+            },
+          };
+        }
+        return {
+          first() {
+            return {
+              async isVisible() {
+                return false;
+              },
+            };
+          },
+        };
+      },
+      locator(selector: string) {
+        if (selector.includes('caption') || selector.includes('textbox')) {
+          return {
+            first() {
+              return {
+                async isVisible() {
+                  return captionVisible;
+                },
+              };
+            },
+          };
+        }
+        if (selector.includes('accept*="image"')) {
+          return {
+            first() {
+              return {
+                async waitFor() {
+                  return undefined;
+                },
+                async setInputFiles(path: string) {
+                  order.push('cover');
+                  preview = `after:${path}`;
+                },
+              };
+            },
+          };
+        }
+        if (selector.includes('crop')) {
+          return {
+            first() {
+              return {
+                async isVisible() {
+                  return false;
+                },
+              };
+            },
+          };
+        }
+        if (selector.includes('[role="dialog"]')) {
+          return {
+            first() {
+              return {
+                locator(inner: string) {
+                  if (inner.includes('accept*="image"')) {
+                    return {
+                      or() {
+                        return {
+                          first() {
+                            return {
+                              async waitFor() {
+                                return undefined;
+                              },
+                              async setInputFiles(path: string) {
+                                order.push('cover');
+                                preview = `after:${path}`;
+                              },
+                            };
+                          },
+                        };
+                      },
+                      first() {
+                        return {
+                          async waitFor() {
+                            return undefined;
+                          },
+                          async setInputFiles(path: string) {
+                            order.push('cover');
+                            preview = `after:${path}`;
+                          },
+                        };
+                      },
+                    };
+                  }
+                  return {
+                    first() {
+                      return {
+                        async isVisible() {
+                          return false;
+                        },
+                      };
+                    },
+                  };
+                },
+                getByRole() {
+                  return {
+                    or() {
+                      return {
+                        or() {
+                          return {
+                            or() {
+                              return {
+                                first() {
+                                  return {
+                                    async isVisible() {
+                                      return false;
+                                    },
+                                  };
+                                },
+                              };
+                            },
+                          };
+                        },
+                      };
+                    },
+                    first() {
+                      return {
+                        async isVisible() {
+                          return false;
+                        },
+                      };
+                    },
+                  };
+                },
+                getByText() {
+                  return {
+                    or() {
+                      return {
+                        first() {
+                          return {
+                            async isVisible() {
+                              return false;
+                            },
+                          };
+                        },
+                      };
+                    },
+                    first() {
+                      return {
+                        async isVisible() {
+                          return false;
+                        },
+                      };
+                    },
+                  };
+                },
+              };
+            },
+            async count() {
+              return 0;
+            },
+          };
+        }
+        return {
+          first() {
+            return {
+              async isVisible() {
+                return false;
+              },
+            };
+          },
+        };
+      },
+      async waitForFunction() {
+        if (captionVisible) {
+          throw new Error('timeout');
+        }
+      },
+      async waitForTimeout() {
+        return undefined;
+      },
+      async evaluate() {
+        if (order.includes('crop') && !order.includes('cover')) {
+          return { width: 1000, height: 1000 };
+        }
+        return preview;
+      },
+      async screenshot() {
+        return undefined;
+      },
+      url: () => 'https://www.instagram.com/',
+    };
+
+    try {
+      const caption = await advanceToCaption(
+        page as never,
+        true,
+        '/tmp/cover.jpg'
+      );
+      expect(await caption.isVisible()).toBe(true);
+      expect(order.indexOf('crop')).toBeLessThan(order.indexOf('cover'));
+      expect(order.indexOf('cover')).toBeLessThan(
+        order.lastIndexOf('next')
+      );
+      expect(
+        logs.some((line) => line.includes('Instagram cover uploaded'))
+      ).toBe(true);
+    } finally {
+      console.log = originalLog;
+    }
+  });
+
+  it('logs and continues when coverPath is set but Cover UI never appears', async () => {
+    let captionVisible = false;
+    let nextEnabled = true;
+    const logs: string[] = [];
+    const originalLog = console.log;
+    console.log = (...args: unknown[]) => {
+      logs.push(args.map(String).join(' '));
+    };
+    const page = {
+      getByText() {
+        return {
+          or() {
+            return this;
+          },
+          first() {
+            return {
+              async isVisible() {
+                return false;
+              },
+              locator() {
+                return {
+                  or(other: unknown) {
+                    return other;
+                  },
+                };
+              },
+            };
+          },
+        };
+      },
+      getByRole(role: string, nameOpts: { name: string | RegExp }) {
+        if (
+          role === 'button' &&
+          nameOpts.name instanceof RegExp &&
+          /select crop/i.test(nameOpts.name.source)
+        ) {
+          return {
+            first() {
+              return {
+                async isVisible() {
+                  return true;
+                },
+                async click() {
+                  return undefined;
+                },
+              };
+            },
+          };
+        }
+        if (
+          role === 'button' &&
+          nameOpts.name instanceof RegExp &&
+          nameOpts.name.source === '^Original'
+        ) {
+          return {
+            first() {
+              return {
+                async isVisible() {
+                  return true;
+                },
+                async click() {
+                  return undefined;
+                },
+              };
+            },
+          };
+        }
+        if (
+          role === 'button' &&
+          nameOpts.name instanceof RegExp &&
+          nameOpts.name.source === '^next$'
+        ) {
+          return {
+            first() {
+              return {
+                async isVisible() {
+                  return nextEnabled;
+                },
+                async click() {
+                  nextEnabled = false;
+                  captionVisible = true;
+                },
+              };
+            },
+          };
+        }
+        return {
+          first() {
+            return {
+              async isVisible() {
+                return false;
+              },
+            };
+          },
+        };
+      },
+      locator(selector: string) {
+        if (selector.includes('caption') || selector.includes('textbox')) {
+          return {
+            first() {
+              return {
+                async isVisible() {
+                  return captionVisible;
+                },
+              };
+            },
+          };
+        }
+        return {
+          first() {
+            return {
+              async isVisible() {
+                return false;
+              },
+            };
+          },
+        };
+      },
+      async waitForFunction() {
+        if (!nextEnabled) {
+          throw new Error('timeout');
+        }
+      },
+      async waitForTimeout() {
+        return undefined;
+      },
+      async evaluate() {
+        return { width: 1000, height: 1000 };
+      },
+    };
+    try {
+      const caption = await advanceToCaption(
+        page as never,
+        true,
+        '/tmp/cover.jpg'
+      );
+      expect(await caption.isVisible()).toBe(true);
+      expect(
+        logs.some((line) =>
+          line.includes('Instagram cover skipped: cover section not found')
+        )
       ).toBe(true);
     } finally {
       console.log = originalLog;
