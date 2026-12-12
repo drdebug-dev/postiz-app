@@ -249,6 +249,92 @@ const captionBox = (page: Page) =>
     )
     .first();
 
+const CAPTION_IN_DIALOG =
+  '[aria-label="Write a caption..."], [aria-label="Write a caption"], textarea[aria-label*="caption" i], div[role="textbox"][aria-label*="caption" i]';
+
+const clickableAncestor = (item: Locator) =>
+  item.locator(
+    'xpath=ancestor-or-self::*[self::a or self::button or @role="button" or @role="link" or (@tabindex and number(@tabindex) >= 0)][1]'
+  );
+
+const clickVisible = async (item: Locator) => {
+  const clickable = clickableAncestor(item);
+  if ((await clickable.count().catch(() => 0)) > 0) {
+    await clickable.first().click({ timeout: 5000 });
+    return;
+  }
+  await item.click({ timeout: 5000 });
+};
+
+const dialogHasCaption = async (dialog: Locator) =>
+  dialog
+    .locator(CAPTION_IN_DIALOG)
+    .first()
+    .isVisible()
+    .catch(() => false);
+
+const INTERSTITIAL_ACTION = /^(ok|got it|not now|continue)$/i;
+
+// Crop is often covered by "Video posts are now shared as reels" with a full-width
+// OK control that is not always exposed as a role=button named exactly "OK".
+export const dismissInterstitials = async (page: Page): Promise<boolean> => {
+  const okRole = page.getByRole('button', { name: /^ok$/i }).first();
+  if (await okRole.isVisible().catch(() => false)) {
+    await okRole.click({ timeout: 5000 });
+    await page.waitForTimeout(800);
+    return true;
+  }
+
+  const okInDialog = page
+    .locator('[role="dialog"]')
+    .getByText(/^ok$/i, { exact: true })
+    .first();
+  if (await okInDialog.isVisible().catch(() => false)) {
+    await clickVisible(okInDialog);
+    await page.waitForTimeout(800);
+    return true;
+  }
+
+  const reelsDialog = page
+    .locator('[role="dialog"]')
+    .filter({ hasText: /shared as reels/i })
+    .first();
+  if (await reelsDialog.isVisible().catch(() => false)) {
+    const action = reelsDialog
+      .getByRole('button', { name: INTERSTITIAL_ACTION })
+      .or(reelsDialog.getByText(INTERSTITIAL_ACTION))
+      .first();
+    if (await action.isVisible().catch(() => false)) {
+      await clickVisible(action);
+      await page.waitForTimeout(800);
+      return true;
+    }
+  }
+
+  const dialogs = page.locator('[role="dialog"]');
+  const total = await dialogs.count().catch(() => 0);
+  for (let index = 0; index < total; index++) {
+    const dialog = dialogs.nth(index);
+    if (!(await dialog.isVisible().catch(() => false))) {
+      continue;
+    }
+    if (await dialogHasCaption(dialog)) {
+      continue;
+    }
+    const action = dialog
+      .getByRole('button', { name: INTERSTITIAL_ACTION })
+      .or(dialog.getByText(/^(OK|Got it|Not now|Continue)$/))
+      .first();
+    if (!(await action.isVisible().catch(() => false))) {
+      continue;
+    }
+    await clickVisible(action);
+    await page.waitForTimeout(800);
+    return true;
+  }
+  return false;
+};
+
 type ComposerFileInput = {
   setInputFiles: (files: string[]) => Promise<void>;
 };
@@ -395,21 +481,17 @@ export const openComposer = async (page: Page): Promise<ComposerFileInput> => {
   }
 };
 
-const advanceToCaption = async (page: Page, video: boolean) => {
+export const advanceToCaption = async (page: Page, video: boolean) => {
   setHeartbeatDetails('instagram-browser: composer steps');
   const stepTimeout = video ? 120_000 : 45_000;
-  for (let step = 0; step < 6; step++) {
+  for (let step = 0; step < 6; ) {
+    if (await dismissInterstitials(page)) {
+      // Interstitials are not composer steps; keep the same budget.
+      continue;
+    }
     const caption = captionBox(page);
     if (await caption.isVisible().catch(() => false)) {
       return caption;
-    }
-    const ok = page.getByRole('button', { name: /^ok$/i }).first();
-    if (
-      (await ok.isVisible().catch(() => false)) &&
-      (await ok.getAttribute('aria-disabled')) !== 'true'
-    ) {
-      await clickButton(ok);
-      continue;
     }
     const next = await enabledButton(page, /^next$/i, stepTimeout);
     if (!next) {
@@ -418,6 +500,7 @@ const advanceToCaption = async (page: Page, video: boolean) => {
     await clickButton(next);
     // The next screen renders another Next button; let this click land first.
     await page.waitForTimeout(600);
+    step += 1;
   }
   const caption = captionBox(page);
   if (await caption.isVisible().catch(() => false)) {
@@ -487,6 +570,7 @@ const publishInPage = async (
   const input = await openComposer(page);
   setHeartbeatDetails('instagram-browser: upload media');
   await input.setInputFiles(files);
+  await dismissInterstitials(page);
   const box = await advanceToCaption(page, video);
   if (caption.trim()) {
     setHeartbeatDetails('instagram-browser: caption');

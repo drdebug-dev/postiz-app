@@ -1,6 +1,8 @@
 import { readFileSync, rmSync } from 'fs';
 
 import {
+  advanceToCaption,
+  dismissInterstitials,
   openComposer,
   postMenuItem,
   saveComposerDebug,
@@ -299,6 +301,359 @@ describe('openComposer', () => {
     await expect(openComposer(page as never)).rejects.toThrow(
       /input\[type="file"\]/
     );
+  });
+});
+
+describe('dismissInterstitials', () => {
+  it('clicks OK on the "shared as reels" dialog even when the match is text, not a button role', async () => {
+    const clicks: string[] = [];
+    let paused = 0;
+    let reelsVisible = true;
+
+    const action: {
+      or: (other: unknown) => typeof action;
+      first: () => typeof action;
+      isVisible: () => Promise<boolean>;
+      click: () => Promise<void>;
+      count: () => Promise<number>;
+      locator: (selector: string) => typeof action;
+    } = {
+      or() {
+        return action;
+      },
+      first() {
+        return action;
+      },
+      async isVisible() {
+        return reelsVisible;
+      },
+      async click() {
+        clicks.push('ok');
+        reelsVisible = false;
+      },
+      async count() {
+        return 1;
+      },
+      locator(selector: string) {
+        if (selector.startsWith('xpath=ancestor-or-self')) {
+          return action;
+        }
+        return action;
+      },
+    };
+
+    const dialog: {
+      filter: (opts: unknown) => typeof dialog;
+      first: () => typeof dialog;
+      isVisible: () => Promise<boolean>;
+      getByRole: (role: string, opts: { name: RegExp }) => typeof action;
+      getByText: (name: RegExp | string, opts?: { exact?: boolean }) => typeof action;
+      locator: (selector: string) => {
+        first: () => { isVisible: () => Promise<boolean> };
+      };
+      or?: never;
+    } = {
+      filter() {
+        return dialog;
+      },
+      first() {
+        return dialog;
+      },
+      async isVisible() {
+        return reelsVisible;
+      },
+      getByRole(_role, opts) {
+        if (opts.name.test('OK')) {
+          return action;
+        }
+        return {
+          ...action,
+          async isVisible() {
+            return false;
+          },
+        };
+      },
+      getByText(name) {
+        const source = name instanceof RegExp ? name.source : String(name);
+        if (/^ok$/i.test(source) || /ok|got it|not now|continue/i.test(source)) {
+          return action;
+        }
+        return {
+          ...action,
+          async isVisible() {
+            return false;
+          },
+        };
+      },
+      locator() {
+        return {
+          first: () => ({
+            async isVisible() {
+              return false;
+            },
+          }),
+        };
+      },
+    };
+
+    const missing = {
+      or() {
+        return missing;
+      },
+      first() {
+        return missing;
+      },
+      async isVisible() {
+        return false;
+      },
+      async click() {
+        return undefined;
+      },
+      async count() {
+        return 0;
+      },
+      locator() {
+        return missing;
+      },
+      getByText() {
+        return missing;
+      },
+      getByRole() {
+        return missing;
+      },
+      filter() {
+        return missing;
+      },
+      nth() {
+        return missing;
+      },
+    };
+
+    const page = {
+      getByRole(role: string, opts: { name: RegExp }) {
+        if (role === 'button' && opts.name.source === '^ok$') {
+          // The blue OK is not exposed as a named button role in this modal.
+          return missing;
+        }
+        return missing;
+      },
+      locator(selector: string) {
+        if (selector === '[role="dialog"]') {
+          return {
+            getByText(name: RegExp | string, opts?: { exact?: boolean }) {
+              const source =
+                name instanceof RegExp ? name.source : String(name);
+              if (opts?.exact && /^ok$/i.test(source)) {
+                return action;
+              }
+              return missing;
+            },
+            filter(opts: { hasText?: RegExp }) {
+              if (opts.hasText?.test('Video posts are now shared as reels')) {
+                return dialog;
+              }
+              return missing;
+            },
+            async count() {
+              return reelsVisible ? 1 : 0;
+            },
+            nth() {
+              return dialog;
+            },
+            first() {
+              return dialog;
+            },
+          };
+        }
+        return missing;
+      },
+      async waitForTimeout(ms: number) {
+        paused += ms;
+      },
+    };
+
+    const dismissed = await dismissInterstitials(page as never);
+    expect(dismissed).toBe(true);
+    expect(clicks).toEqual(['ok']);
+    expect(paused).toBe(800);
+
+    const again = await dismissInterstitials(page as never);
+    expect(again).toBe(false);
+  });
+
+  it('dismisses the reels modal inside advanceToCaption without consuming a step', async () => {
+    const clicks: string[] = [];
+    let reelsVisible = true;
+    let captionVisible = false;
+    let nextCalls = 0;
+
+    const okAction = {
+      or() {
+        return okAction;
+      },
+      first() {
+        return okAction;
+      },
+      async isVisible() {
+        return reelsVisible;
+      },
+      async click() {
+        clicks.push('ok');
+        reelsVisible = false;
+        captionVisible = true;
+      },
+      async count() {
+        return 1;
+      },
+      locator() {
+        return okAction;
+      },
+      getByText() {
+        return okAction;
+      },
+      getByRole() {
+        return okAction;
+      },
+      filter() {
+        return okAction;
+      },
+    };
+
+    const page = {
+      getByRole(role: string, opts: { name: RegExp }) {
+        if (role === 'button' && opts.name.source === '^ok$') {
+          return {
+            first() {
+              return {
+                async isVisible() {
+                  return false;
+                },
+                async getAttribute() {
+                  return null;
+                },
+                async click() {
+                  return undefined;
+                },
+              };
+            },
+          };
+        }
+        if (role === 'button' && opts.name.source === '^next$') {
+          nextCalls += 1;
+          return {
+            first() {
+              return {
+                async isVisible() {
+                  return false;
+                },
+              };
+            },
+          };
+        }
+        return okAction;
+      },
+      locator(selector: string) {
+        if (
+          selector.includes('Write a caption') ||
+          selector.includes('caption')
+        ) {
+          return {
+            first() {
+              return {
+                async isVisible() {
+                  return captionVisible;
+                },
+              };
+            },
+          };
+        }
+        if (selector === '[role="dialog"]') {
+          return {
+            getByText() {
+              return {
+                first() {
+                  return {
+                    async isVisible() {
+                      return reelsVisible;
+                    },
+                    async click() {
+                      clicks.push('ok');
+                      reelsVisible = false;
+                      captionVisible = true;
+                    },
+                    locator() {
+                      return {
+                        first() {
+                          return {
+                            async count() {
+                              return 1;
+                            },
+                            async click() {
+                              clicks.push('ok');
+                              reelsVisible = false;
+                              captionVisible = true;
+                            },
+                          };
+                        },
+                        async count() {
+                          return 1;
+                        },
+                      };
+                    },
+                    async count() {
+                      return 1;
+                    },
+                  };
+                },
+              };
+            },
+            filter() {
+              return {
+                first() {
+                  return {
+                    async isVisible() {
+                      return reelsVisible;
+                    },
+                    getByRole() {
+                      return okAction;
+                    },
+                    getByText() {
+                      return okAction;
+                    },
+                  };
+                },
+              };
+            },
+            async count() {
+              return 0;
+            },
+            nth() {
+              return okAction;
+            },
+          };
+        }
+        return {
+          first() {
+            return {
+              async isVisible() {
+                return false;
+              },
+            };
+          },
+        };
+      },
+      async waitForFunction() {
+        throw new Error('timeout');
+      },
+      async waitForTimeout() {
+        return undefined;
+      },
+    };
+
+    const caption = await advanceToCaption(page as never, true);
+    expect(clicks).toContain('ok');
+    expect(nextCalls).toBe(0);
+    expect(await caption.isVisible()).toBe(true);
   });
 });
 
