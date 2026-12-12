@@ -6,7 +6,9 @@ import {
   openComposer,
   postMenuItem,
   saveComposerDebug,
+  selectCropAspect,
   waitForReelsInterstitial,
+  waitForShareOutcome,
 } from './instagram.browser.publish';
 
 type Phase = {
@@ -669,6 +671,553 @@ describe('saveComposerDebug', () => {
       expect(logs.some((line) => line.includes(htmlPath))).toBe(true);
       rmSync(txt, { force: true });
       rmSync(htmlPath, { force: true });
+    } finally {
+      console.log = originalLog;
+    }
+  });
+});
+
+const sharePage = (opts: {
+  mode: 'success-text' | 'sharing-then-gone' | 'failed' | 'timeout';
+}) => {
+  const logs: string[] = [];
+  const clicks: string[] = [];
+  const originalLog = console.log;
+  console.log = (...args: unknown[]) => {
+    logs.push(args.map(String).join(' '));
+  };
+  let polls = 0;
+  let sharing = opts.mode === 'sharing-then-gone' || opts.mode === 'timeout';
+  let success = opts.mode === 'success-text';
+  let failed = opts.mode === 'failed';
+  let now = 1_000_000;
+  const originalNow = Date.now;
+  Date.now = () => now;
+
+  const visibleNode = (visible: () => boolean) => ({
+    first() {
+      return this;
+    },
+    async isVisible() {
+      return visible();
+    },
+  });
+
+  const page = {
+    locator(selector: string) {
+      if (selector.includes("Post couldn't be shared")) {
+        return visibleNode(() => failed);
+      }
+      if (selector.includes('aria-label="Sharing"')) {
+        return visibleNode(() => sharing);
+      }
+      if (selector === '[role="dialog"]') {
+        return {
+          async count() {
+            return 1;
+          },
+          nth() {
+            return {
+              async evaluate() {
+                return '<div role="dialog" aria-label="Sharing">spinner</div>';
+              },
+            };
+          },
+        };
+      }
+      return visibleNode(() => false);
+    },
+    getByRole(role: string, nameOpts: { name: string | RegExp }) {
+      const name = String(nameOpts.name);
+      if (role === 'heading' && /Sharing/i.test(name)) {
+        return visibleNode(() => sharing);
+      }
+      return visibleNode(() => false);
+    },
+    getByText(text: string | RegExp) {
+      const source = text instanceof RegExp ? text.source : text;
+      if (/Post shared|Your post has been shared|Reel shared/i.test(source)) {
+        return visibleNode(() => success);
+      }
+      if (/Post couldn't be shared/i.test(source)) {
+        return visibleNode(() => failed);
+      }
+      if (/^Sharing$/i.test(source) || source === '^Sharing$') {
+        return visibleNode(() => sharing);
+      }
+      if (source.includes('Try again') || /try again/i.test(source)) {
+        return {
+          first() {
+            return {
+              async isVisible() {
+                return failed;
+              },
+              async click() {
+                clicks.push('try-again');
+              },
+            };
+          },
+        };
+      }
+      return visibleNode(() => false);
+    },
+    async waitForTimeout(ms: number) {
+      polls += 1;
+      if (opts.mode === 'sharing-then-gone' && polls >= 2) {
+        sharing = false;
+        success = true;
+      }
+      if (opts.mode === 'timeout') {
+        now += 3 * 60 * 1000;
+      } else {
+        now += ms;
+      }
+    },
+    async screenshot() {
+      return undefined;
+    },
+    url: () => 'https://www.instagram.com/',
+  };
+
+  return {
+    page,
+    logs,
+    clicks,
+    restore() {
+      console.log = originalLog;
+      Date.now = originalNow;
+    },
+  };
+};
+
+describe('waitForShareOutcome', () => {
+  it('waits while Sharing is visible then succeeds on shared text', async () => {
+    const harness = sharePage({ mode: 'sharing-then-gone' });
+    try {
+      await expect(
+        waitForShareOutcome(harness.page as never, false)
+      ).resolves.toBe('success');
+      expect(
+        harness.logs.some((line) => line.includes('share clicked'))
+      ).toBe(true);
+      expect(
+        harness.logs.some((line) => line.includes('sharing visible'))
+      ).toBe(true);
+      expect(
+        harness.logs.some((line) => line.includes('sharing finished'))
+      ).toBe(true);
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('throws Post couldn\'t be shared without clicking Try again', async () => {
+    const harness = sharePage({ mode: 'failed' });
+    try {
+      await expect(
+        waitForShareOutcome(harness.page as never, false)
+      ).rejects.toThrow("Post couldn't be shared");
+      expect(harness.clicks).not.toContain('try-again');
+      expect(
+        harness.logs.some((line) => line.includes('sharing failed'))
+      ).toBe(true);
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('throws after the image timeout while Sharing remains visible', async () => {
+    const harness = sharePage({ mode: 'timeout' });
+    try {
+      await expect(
+        waitForShareOutcome(harness.page as never, false)
+      ).rejects.toThrow('Instagram was still sharing after 2 minutes');
+      expect(
+        harness.logs.some((line) => line.includes('sharing timed out'))
+      ).toBe(true);
+    } finally {
+      harness.restore();
+    }
+  });
+});
+
+const cropPage = (opts: {
+  toggle: boolean;
+  original?: boolean;
+  portrait?: boolean;
+  ratios?: string[];
+}) => {
+  const logs: string[] = [];
+  const clicks: string[] = [];
+  const originalLog = console.log;
+  console.log = (...args: unknown[]) => {
+    logs.push(args.map(String).join(' '));
+  };
+  let menuOpen = false;
+  const ratios = opts.ratios || ['Original', '1:1', '9:16', '4:5', '16:9'];
+
+  const optionNode = (label: string) => ({
+    first() {
+      return this;
+    },
+    async isVisible() {
+      return menuOpen && ratios.includes(label);
+    },
+    async click() {
+      clicks.push(label);
+      menuOpen = false;
+    },
+    async count() {
+      return menuOpen && ratios.includes(label) ? 1 : 0;
+    },
+    locator() {
+      return this;
+    },
+  });
+
+  const page = {
+    getByRole(role: string, nameOpts: { name: string | RegExp }) {
+      const name = nameOpts.name;
+      if (
+        role === 'button' &&
+        name instanceof RegExp &&
+        /select crop/i.test(name.source)
+      ) {
+        return {
+          first() {
+            return {
+              async isVisible() {
+                return opts.toggle;
+              },
+              async click() {
+                clicks.push('crop-toggle');
+                menuOpen = true;
+              },
+            };
+          },
+        };
+      }
+      if (
+        (role === 'button' || role === 'menuitem') &&
+        name instanceof RegExp
+      ) {
+        const label = ratios.find((item) => name.test(item));
+        if (label) {
+          if (label === 'Original' && opts.original === false) {
+            return optionNode('__missing__');
+          }
+          return optionNode(label);
+        }
+      }
+      return {
+        first() {
+          return {
+            async isVisible() {
+              return false;
+            },
+          };
+        },
+      };
+    },
+    getByText(text: string, textOpts?: { exact?: boolean }) {
+      if (typeof text === 'string' && ratios.includes(text)) {
+        if (text === 'Original' && opts.original === false) {
+          return {
+            first() {
+              return {
+                async isVisible() {
+                  return false;
+                },
+              };
+            },
+          };
+        }
+        return optionNode(text);
+      }
+      return {
+        first() {
+          return {
+            async isVisible() {
+              return false;
+            },
+            locator() {
+              return {
+                async count() {
+                  return 0;
+                },
+                first() {
+                  return {
+                    async click() {
+                      return undefined;
+                    },
+                  };
+                },
+              };
+            },
+          };
+        },
+      };
+    },
+    locator(selector: string) {
+      if (selector.includes('crop')) {
+        return {
+          first() {
+            return {
+              async isVisible() {
+                return false;
+              },
+            };
+          },
+        };
+      }
+      if (selector.startsWith('xpath=ancestor-or-self')) {
+        return {
+          async count() {
+            return 0;
+          },
+          first() {
+            return {
+              async click() {
+                return undefined;
+              },
+            };
+          },
+        };
+      }
+      return {
+        first() {
+          return {
+            async isVisible() {
+              return false;
+            },
+          };
+        },
+      };
+    },
+    async evaluate() {
+      if (opts.portrait) {
+        return { width: 720, height: 1280 };
+      }
+      return { width: 1280, height: 720 };
+    },
+    async waitForTimeout() {
+      return undefined;
+    },
+  };
+
+  return {
+    page,
+    logs,
+    clicks,
+    restore() {
+      console.log = originalLog;
+    },
+  };
+};
+
+describe('selectCropAspect', () => {
+  it('clicks Original when the crop toggle is present', async () => {
+    const harness = cropPage({ toggle: true });
+    try {
+      await expect(selectCropAspect(harness.page as never)).resolves.toBe(
+        'Original'
+      );
+      expect(harness.clicks).toEqual(['crop-toggle', 'Original']);
+      expect(
+        harness.logs.some((line) =>
+          line.includes('Instagram crop set to Original')
+        )
+      ).toBe(true);
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('falls back to 9:16 for portrait media when Original is missing', async () => {
+    const harness = cropPage({
+      toggle: true,
+      original: false,
+      portrait: true,
+      ratios: ['1:1', '9:16', '4:5'],
+    });
+    try {
+      await expect(selectCropAspect(harness.page as never)).resolves.toBe(
+        '9:16'
+      );
+      expect(harness.clicks).toContain('9:16');
+      expect(
+        harness.logs.some((line) => line.includes('Instagram crop set to 9:16'))
+      ).toBe(true);
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('logs and continues when the crop toggle is missing', async () => {
+    const harness = cropPage({ toggle: false });
+    try {
+      await expect(
+        selectCropAspect(harness.page as never)
+      ).resolves.toBeUndefined();
+      expect(harness.clicks).toEqual([]);
+      expect(
+        harness.logs.some((line) => line.includes('crop toggle not found'))
+      ).toBe(true);
+    } finally {
+      harness.restore();
+    }
+  });
+});
+
+describe('advanceToCaption crop', () => {
+  it('selects crop before the first Next click', async () => {
+    const order: string[] = [];
+    let captionVisible = false;
+    let nextEnabled = true;
+    const page = {
+      getByText() {
+        return {
+          first() {
+            return {
+              async isVisible() {
+                return false;
+              },
+            };
+          },
+        };
+      },
+      getByRole(role: string, nameOpts: { name: string | RegExp }) {
+        if (
+          role === 'button' &&
+          nameOpts.name instanceof RegExp &&
+          /select crop/i.test(nameOpts.name.source)
+        ) {
+          return {
+            first() {
+              return {
+                async isVisible() {
+                  return true;
+                },
+                async click() {
+                  order.push('crop');
+                },
+              };
+            },
+          };
+        }
+        if (
+          role === 'button' &&
+          nameOpts.name instanceof RegExp &&
+          nameOpts.name.source === '^Original'
+        ) {
+          return {
+            first() {
+              return {
+                async isVisible() {
+                  return order.includes('crop');
+                },
+                async click() {
+                  order.push('Original');
+                },
+              };
+            },
+          };
+        }
+        if (
+          role === 'button' &&
+          nameOpts.name instanceof RegExp &&
+          nameOpts.name.source === '^next$'
+        ) {
+          return {
+            first() {
+              return {
+                async isVisible() {
+                  return nextEnabled;
+                },
+                async click() {
+                  order.push('next');
+                  nextEnabled = false;
+                  captionVisible = true;
+                },
+              };
+            },
+          };
+        }
+        return {
+          first() {
+            return {
+              async isVisible() {
+                return false;
+              },
+            };
+          },
+        };
+      },
+      locator(selector: string) {
+        if (selector.includes('caption') || selector.includes('textbox')) {
+          return {
+            first() {
+              return {
+                async isVisible() {
+                  return captionVisible;
+                },
+              };
+            },
+          };
+        }
+        if (selector.includes('crop')) {
+          return {
+            first() {
+              return {
+                async isVisible() {
+                  return false;
+                },
+              };
+            },
+          };
+        }
+        return {
+          first() {
+            return {
+              async isVisible() {
+                return false;
+              },
+            };
+          },
+        };
+      },
+      async waitForFunction(
+        _fn: unknown,
+        _arg: unknown,
+        opts?: { timeout?: number }
+      ) {
+        if (!nextEnabled) {
+          throw new Error('timeout');
+        }
+        if (opts?.timeout && opts.timeout < 1000) {
+          throw new Error('timeout');
+        }
+      },
+      async waitForTimeout() {
+        return undefined;
+      },
+      async evaluate() {
+        return { width: 1000, height: 1000 };
+      },
+    };
+    const logs: string[] = [];
+    const originalLog = console.log;
+    console.log = (...args: unknown[]) => {
+      logs.push(args.map(String).join(' '));
+    };
+    try {
+      const caption = await advanceToCaption(page as never, false);
+      expect(await caption.isVisible()).toBe(true);
+      expect(order.indexOf('crop')).toBeLessThan(order.indexOf('next'));
+      expect(order).toContain('Original');
+      expect(
+        logs.some((line) => line.includes('Instagram crop set to Original'))
+      ).toBe(true);
     } finally {
       console.log = originalLog;
     }

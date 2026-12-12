@@ -523,9 +523,119 @@ export const openComposer = async (page: Page): Promise<ComposerFileInput> => {
   }
 };
 
+const mediaOrientation = async (
+  page: Page
+): Promise<'portrait' | 'landscape' | 'unknown'> => {
+  const size = await page
+    .evaluate(() => {
+      const root =
+        document.querySelector('[role="dialog"]') || document.body;
+      const video = root.querySelector('video') as HTMLVideoElement | null;
+      if (video && (video.videoWidth || video.videoHeight)) {
+        return { width: video.videoWidth, height: video.videoHeight };
+      }
+      const img = root.querySelector('img') as HTMLImageElement | null;
+      if (img && (img.naturalWidth || img.naturalHeight)) {
+        return { width: img.naturalWidth, height: img.naturalHeight };
+      }
+      return undefined;
+    })
+    .catch(() => undefined);
+  if (!size?.width || !size?.height) {
+    return 'unknown';
+  }
+  if (size.height > size.width) {
+    return 'portrait';
+  }
+  if (size.width > size.height) {
+    return 'landscape';
+  }
+  return 'unknown';
+};
+
+const cropToggle = async (page: Page) => {
+  const byRole = page.getByRole('button', { name: /select crop/i }).first();
+  if (await byRole.isVisible().catch(() => false)) {
+    return byRole;
+  }
+  const labeled = page
+    .locator(
+      'button:has(svg[aria-label="Select crop" i]), button:has(svg[aria-label="Select Crop" i]), [role="button"]:has(svg[aria-label="Select crop" i]), [role="button"]:has(svg[aria-label="Select Crop" i])'
+    )
+    .first();
+  if (await labeled.isVisible().catch(() => false)) {
+    return labeled;
+  }
+  const anyCrop = page
+    .locator('button:has(svg[aria-label*="crop" i]), [role="button"]:has(svg[aria-label*="crop" i])')
+    .first();
+  if (await anyCrop.isVisible().catch(() => false)) {
+    return anyCrop;
+  }
+  return undefined;
+};
+
+const cropOption = async (page: Page, label: string) => {
+  const pattern = new RegExp(`^${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`);
+  for (const role of ['button', 'menuitem'] as const) {
+    const item = page.getByRole(role, { name: pattern }).first();
+    if (await item.isVisible().catch(() => false)) {
+      return item;
+    }
+  }
+  const text = page.getByText(label, { exact: true }).first();
+  if (await text.isVisible().catch(() => false)) {
+    const clickable = clickableAncestor(text);
+    if ((await clickable.count().catch(() => 0)) > 0) {
+      return clickable.first();
+    }
+    return text;
+  }
+  return undefined;
+};
+
+// Instagram defaults Crop to 1:1; pick Original (or a sensible aspect) before Next.
+export const selectCropAspect = async (page: Page) => {
+  const toggle = await cropToggle(page);
+  if (!toggle) {
+    console.log('Instagram crop toggle not found; continuing');
+    return undefined;
+  }
+  await toggle.click({ timeout: 5000 }).catch(() => undefined);
+  await page.waitForTimeout(400);
+
+  let chosen = 'Original';
+  let option = await cropOption(page, 'Original');
+  if (!option) {
+    const orientation = await mediaOrientation(page);
+    const fallbacks =
+      orientation === 'portrait'
+        ? ['9:16', '4:5']
+        : orientation === 'landscape'
+          ? ['16:9']
+          : ['4:5'];
+    for (const label of fallbacks) {
+      option = await cropOption(page, label);
+      if (option) {
+        chosen = label;
+        break;
+      }
+    }
+  }
+  if (!option) {
+    console.log('Instagram crop menu opened but no ratio option found; continuing');
+    return undefined;
+  }
+  await option.click({ timeout: 5000 }).catch(() => undefined);
+  await page.waitForTimeout(400);
+  console.log(`Instagram crop set to ${chosen}`);
+  return chosen;
+};
+
 export const advanceToCaption = async (page: Page, video: boolean) => {
   setHeartbeatDetails('instagram-browser: composer steps');
   const stepTimeout = video ? 120_000 : 45_000;
+  let cropTried = false;
   for (let step = 0; step < 6; ) {
     if (await dismissInterstitials(page)) {
       // Interstitials are not composer steps; keep the same budget.
@@ -534,6 +644,10 @@ export const advanceToCaption = async (page: Page, video: boolean) => {
     const caption = captionBox(page);
     if (await caption.isVisible().catch(() => false)) {
       return caption;
+    }
+    if (!cropTried) {
+      cropTried = true;
+      await selectCropAspect(page);
     }
     const next = await enabledButton(page, /^next$/i, stepTimeout);
     if (!next) {
@@ -568,14 +682,118 @@ const readConfigure = async (page: Page, video: boolean) => {
     .catch(() => undefined);
 };
 
-const releaseFromPage = async (page: Page, username: string) => {
-  const shared = page.getByText(/has been shared/i).first();
-  const confirmed = await shared
-    .waitFor({ state: 'visible', timeout: 20000 })
-    .then(() => true)
+export const sharingDialogVisible = async (page: Page) => {
+  const byLabel = page.locator('[role="dialog"][aria-label="Sharing"]').first();
+  if (await byLabel.isVisible().catch(() => false)) {
+    return true;
+  }
+  const heading = page.getByRole('heading', { name: /^Sharing$/i }).first();
+  if (await heading.isVisible().catch(() => false)) {
+    return true;
+  }
+  const text = page.getByText(/^Sharing$/i).first();
+  return text.isVisible().catch(() => false);
+};
+
+export const shareFailedDialogVisible = async (page: Page) => {
+  const byLabel = page
+    .locator('[role="dialog"][aria-label="Post couldn\'t be shared"]')
+    .first();
+  if (await byLabel.isVisible().catch(() => false)) {
+    return true;
+  }
+  const text = page.getByText(/Post couldn't be shared/i).first();
+  return text.isVisible().catch(() => false);
+};
+
+export const shareSuccessVisible = async (page: Page) =>
+  page
+    .getByText(/Post shared|Your post has been shared|Reel shared/i)
+    .first()
+    .isVisible()
     .catch(() => false);
-  if (!confirmed || !username) {
-    return undefined;
+
+const elapsedSeconds = (started: number) =>
+  Math.max(0, Math.round((Date.now() - started) / 1000));
+
+// Stay on the page while Instagram shows the Sharing spinner; closing early aborts video upload.
+export const waitForShareOutcome = async (page: Page, video: boolean) => {
+  const minutes = video ? 10 : 2;
+  const timeoutMs = minutes * 60 * 1000;
+  const started = Date.now();
+  console.log(`Instagram share clicked elapsed=${elapsedSeconds(started)}s`);
+  setHeartbeatDetails('instagram-browser: share');
+
+  let sawSharing = false;
+  while (Date.now() - started < timeoutMs) {
+    if (await shareFailedDialogVisible(page)) {
+      console.log(
+        `Instagram sharing failed elapsed=${elapsedSeconds(started)}s`
+      );
+      throw composerError("Post couldn't be shared");
+    }
+    if (await shareSuccessVisible(page)) {
+      console.log(
+        `Instagram sharing finished elapsed=${elapsedSeconds(started)}s`
+      );
+      return 'success' as const;
+    }
+    const sharing = await sharingDialogVisible(page);
+    if (sharing) {
+      if (!sawSharing) {
+        sawSharing = true;
+        console.log(
+          `Instagram sharing visible elapsed=${elapsedSeconds(started)}s`
+        );
+        setHeartbeatDetails('instagram-browser: sharing');
+      }
+    } else if (sawSharing) {
+      console.log(
+        `Instagram sharing finished elapsed=${elapsedSeconds(started)}s`
+      );
+      return 'success' as const;
+    }
+    await page.waitForTimeout(2000);
+  }
+
+  if (await shareFailedDialogVisible(page)) {
+    console.log(`Instagram sharing failed elapsed=${elapsedSeconds(started)}s`);
+    throw composerError("Post couldn't be shared");
+  }
+  if (await shareSuccessVisible(page)) {
+    console.log(
+      `Instagram sharing finished elapsed=${elapsedSeconds(started)}s`
+    );
+    return 'success' as const;
+  }
+  if (sawSharing && (await sharingDialogVisible(page))) {
+    console.log(
+      `Instagram sharing timed out elapsed=${elapsedSeconds(started)}s`
+    );
+    await saveComposerDebug(page);
+    throw composerError(
+      `Instagram was still sharing after ${minutes} minutes`
+    );
+  }
+  if (sawSharing) {
+    console.log(
+      `Instagram sharing finished elapsed=${elapsedSeconds(started)}s`
+    );
+    return 'success' as const;
+  }
+  console.log(
+    `Instagram sharing timed out elapsed=${elapsedSeconds(started)}s`
+  );
+  await saveComposerDebug(page);
+  throw composerError(`Instagram was still sharing after ${minutes} minutes`);
+};
+
+export const releaseFromProfile = async (page: Page, username: string) => {
+  if (!username) {
+    return {
+      postId: 'shared',
+      releaseURL: 'https://www.instagram.com/',
+    };
   }
   setHeartbeatDetails('instagram-browser: read new post');
   await page
@@ -598,6 +816,33 @@ const releaseFromPage = async (page: Page, username: string) => {
   const path = href.startsWith('http') ? href : `https://www.instagram.com${href}`;
   const code = path.split('/').filter(Boolean).pop() || 'shared';
   return { postId: code, releaseURL: path.split('?')[0] };
+};
+
+const configureRelease = async (
+  pending: Promise<Awaited<ReturnType<typeof readConfigure>>>
+) => {
+  const response = await pending;
+  if (!response) {
+    return undefined;
+  }
+  const body = await response.json().catch(() => ({}));
+  const failure =
+    instagramApiFailure(String(body?.message || body?.error_type || '')) ||
+    (body?.status === 'fail'
+      ? instagramWall(response.url(), JSON.stringify(body).slice(0, 2000))
+      : undefined);
+  if (failure === INSTAGRAM_RATE_LIMITED) {
+    throw composerError(failure);
+  }
+  if (failure) {
+    throw reconnectError(failure);
+  }
+  if (body?.status === 'fail' || body?.spam) {
+    throw composerError(
+      'Instagram blocked this post. Open Instagram and clear any warning on the account before trying again.'
+    );
+  }
+  return instagramRelease(body, response.url());
 };
 
 const publishInPage = async (
@@ -633,39 +878,28 @@ const publishInPage = async (
   }
   setHeartbeatDetails('instagram-browser: share');
   const pending = readConfigure(page, video);
+  let apiRelease: { postId: string; releaseURL: string } | undefined;
+  let apiError: unknown;
+  const pendingRelease = configureRelease(pending).then(
+    (release) => {
+      apiRelease = release;
+    },
+    (err) => {
+      apiError = err;
+    }
+  );
   await clickButton(share);
-  const response = await pending;
-  if (response) {
-    const body = await response.json().catch(() => ({}));
-    const failure =
-      instagramApiFailure(String(body?.message || body?.error_type || '')) ||
-      (body?.status === 'fail'
-        ? instagramWall(response.url(), JSON.stringify(body).slice(0, 2000))
-        : undefined);
-    if (failure === INSTAGRAM_RATE_LIMITED) {
-      throw composerError(failure);
-    }
-    if (failure) {
-      throw reconnectError(failure);
-    }
-    if (body?.status === 'fail' || body?.spam) {
-      throw composerError(
-        'Instagram blocked this post. Open Instagram and clear any warning on the account before trying again.'
-      );
-    }
-    const release = instagramRelease(body, response.url());
-    if (release) {
-      return release;
-    }
+  // Wait on the Sharing dialog so Chromium is not closed mid-upload.
+  await waitForShareOutcome(page, video);
+  await Promise.race([pendingRelease, page.waitForTimeout(1000)]);
+  if (apiError) {
+    throw apiError;
+  }
+  if (apiRelease) {
+    return apiRelease;
   }
   await assertLoggedIn(page);
-  const fromProfile = await releaseFromPage(page, username);
-  if (fromProfile) {
-    return fromProfile;
-  }
-  throw composerError(
-    'Instagram did not confirm the post. Check the account before posting again so you do not publish it twice. If Instagram asked you to log in or pass a security check, reconnect this channel with a fresh session.'
-  );
+  return releaseFromProfile(page, username);
 };
 
 const sessionFailure = (status: number, raw: string, url: string) => {
