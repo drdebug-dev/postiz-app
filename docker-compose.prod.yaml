@@ -1,0 +1,176 @@
+# Production (VPS) stack: Postiz + content-pipeline behind the host's existing Traefik.
+# Secrets come from .env.local via ${VAR}; nothing secret lives in this file.
+# Deploy: docker compose -f docker-compose.prod.yaml --env-file .env.local up -d --build
+name: postiz-prod
+x-logging: &logging
+  driver: json-file
+  options: {max-size: '10m', max-file: '3'}
+services:
+  postiz:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+    image: postiz-prod-postiz:latest
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      MAIN_URL: '${PUBLIC_URL:-https://c.vipyadak.com}'
+      FRONTEND_URL: '${PUBLIC_URL:-https://c.vipyadak.com}'
+      NEXT_PUBLIC_BACKEND_URL: '${PUBLIC_URL:-https://c.vipyadak.com}/api'
+      JWT_SECRET: '${JWT_SECRET}'
+      DATABASE_URL: 'postgresql://postiz-user:postiz-password@postiz-postgres:5432/postiz-db-local'
+      REDIS_URL: 'redis://postiz-redis:6379'
+      BACKEND_INTERNAL_URL: 'http://localhost:3000'
+      TEMPORAL_ADDRESS: 'temporal:7233'
+      IS_GENERAL: 'true'
+      DISABLE_REGISTRATION: '${DISABLE_REGISTRATION:-true}'
+      STORAGE_PROVIDER: 'local'
+      UPLOAD_DIRECTORY: '/uploads'
+      NEXT_PUBLIC_UPLOAD_DIRECTORY: '/uploads'
+      NX_ADD_PLUGINS: 'false'
+      API_LIMIT: 30
+      TELEGRAM_TOKEN: '${TELEGRAM_TOKEN}'
+      TELEGRAM_BOT_NAME: '${TELEGRAM_BOT_NAME}'
+    volumes:
+      - postiz-config:/config/
+      - postiz-uploads:/uploads/
+    networks: [postiz-network, temporal-network]
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=postiz-prod_postiz-network
+      - traefik.http.routers.postiz-prod.rule=Host(`c.vipyadak.com`)
+      - traefik.http.routers.postiz-prod.entrypoints=websecure
+      - traefik.http.routers.postiz-prod.tls=true
+      - traefik.http.routers.postiz-prod.tls.certresolver=letsencrypt
+      - traefik.http.routers.postiz-prod.service=postiz-prod
+      - traefik.http.services.postiz-prod.loadbalancer.server.port=5000
+    depends_on:
+      postiz-postgres: {condition: service_healthy}
+      postiz-redis: {condition: service_healthy}
+      temporal: {condition: service_started}
+  telegram-bot-api:
+    image: aiogram/telegram-bot-api:latest
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      TELEGRAM_API_ID: '${TELEGRAM_API_ID}'
+      TELEGRAM_API_HASH: '${TELEGRAM_API_HASH}'
+      TELEGRAM_LOCAL: '1'
+    volumes:
+      - telegram-bot-api-data:/var/lib/telegram-bot-api
+    networks: [postiz-network]
+  content-pipeline:
+    build:
+      context: ./content-pipeline
+    image: postiz-prod-content-pipeline:latest
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      READER_BOT_TOKEN: '${READER_BOT_TOKEN}'
+      RAW_CHANNEL_ID: '${RAW_CHANNEL_ID}'
+      LLM_BASE_URL: '${LLM_BASE_URL}'
+      LLM_API_KEY: '${LLM_API_KEY}'
+      LLM_MODEL: '${LLM_MODEL}'
+      POSTIZ_API_URL: '${POSTIZ_API_URL}'
+      POSTIZ_API_KEY: '${POSTIZ_API_KEY}'
+      PUBLIC_MEDIA_BASE_URL: '${PUBLIC_MEDIA_BASE_URL:-}'
+      PLATFORMS: '${PLATFORMS}'
+      TELEGRAM_API_BASE: '${TELEGRAM_API_BASE:-http://telegram-bot-api:8081}'
+      TELEGRAM_LOCAL_PREFIX: /var/lib/telegram-bot-api
+      TELEGRAM_LOCAL_ROOT: /var/lib/telegram-bot-api
+      DATA_DIR: /data
+      MEDIA_DIR: /media
+      CONFIG_DIR: /app/config
+    volumes:
+      - content-pipeline-data:/data
+      - content-pipeline-media:/media
+      - telegram-bot-api-data:/var/lib/telegram-bot-api:ro
+      - ./content-pipeline/config:/app/config:ro
+      - ./content-pipeline/inbox:/inbox
+    networks: [postiz-network]
+    depends_on:
+      telegram-bot-api: {condition: service_started}
+  postiz-postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      POSTGRES_PASSWORD: postiz-password
+      POSTGRES_USER: postiz-user
+      POSTGRES_DB: postiz-db-local
+    volumes: [postgres-volume:/var/lib/postgresql/data]
+    networks: [postiz-network]
+    healthcheck:
+      test: pg_isready -U postiz-user -d postiz-db-local
+      interval: 10s
+      timeout: 3s
+      retries: 5
+  postiz-redis:
+    image: redis:7.2
+    restart: unless-stopped
+    logging: *logging
+    healthcheck:
+      test: redis-cli ping
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    volumes: [postiz-redis-data:/data]
+    networks: [postiz-network]
+  temporal-elasticsearch:
+    image: elasticsearch:7.17.27
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      - cluster.routing.allocation.disk.threshold_enabled=true
+      - cluster.routing.allocation.disk.watermark.low=512mb
+      - cluster.routing.allocation.disk.watermark.high=256mb
+      - cluster.routing.allocation.disk.watermark.flood_stage=128mb
+      - discovery.type=single-node
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+      - xpack.security.enabled=false
+    mem_limit: 1g
+    networks: [temporal-network]
+    expose: [9200]
+    volumes: [temporal-es-data:/usr/share/elasticsearch/data]
+  temporal-postgresql:
+    image: postgres:16
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      POSTGRES_PASSWORD: temporal
+      POSTGRES_USER: temporal
+    networks: [temporal-network]
+    expose: [5432]
+    volumes: [temporal-pg-data:/var/lib/postgresql/data]
+  temporal:
+    image: temporalio/auto-setup:1.28.1
+    restart: unless-stopped
+    logging: *logging
+    depends_on: [temporal-postgresql, temporal-elasticsearch]
+    environment:
+      - DB=postgres12
+      - DB_PORT=5432
+      - POSTGRES_USER=temporal
+      - POSTGRES_PWD=temporal
+      - POSTGRES_SEEDS=temporal-postgresql
+      - DYNAMIC_CONFIG_FILE_PATH=config/dynamicconfig/development-sql.yaml
+      - ENABLE_ES=true
+      - ES_SEEDS=temporal-elasticsearch
+      - ES_VERSION=v7
+      - TEMPORAL_NAMESPACE=default
+    networks: [temporal-network]
+    volumes:
+      - ./dynamicconfig:/etc/temporal/config/dynamicconfig
+volumes:
+  postgres-volume:
+  postiz-redis-data:
+  postiz-config:
+  postiz-uploads:
+  temporal-es-data:
+  temporal-pg-data:
+  content-pipeline-data:
+  content-pipeline-media:
+  telegram-bot-api-data:
+networks:
+  postiz-network:
+  temporal-network:
