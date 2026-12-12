@@ -13,6 +13,23 @@ export const INSTAGRAM_CHECKPOINT =
 export const INSTAGRAM_TWO_FACTOR =
   'Instagram is asking for a login code (2FA). Finish signing in in your browser, export a fresh session, and reconnect this channel.';
 
+export const INSTAGRAM_RATE_LIMITED =
+  'Instagram is rate limiting this server right now. Wait about 5 minutes, then connect again with the same session. Do not keep retrying — each attempt makes the cooldown longer.';
+
+export const instagramRateLimited = (status: number, body: string, url = '') => {
+  if (status === 429) {
+    return INSTAGRAM_RATE_LIMITED;
+  }
+  const haystack = `${url}\n${body}`.toLowerCase();
+  if (
+    haystack.includes('wait a few minutes') ||
+    haystack.includes('try again later') ||
+    haystack.includes('please wait a few')
+  ) {
+    return INSTAGRAM_RATE_LIMITED;
+  }
+  return undefined;
+};
 const REQUIRED_COOKIES = ['sessionid', 'csrftoken', 'ds_user_id'] as const;
 
 export type InstagramSameSite = 'Strict' | 'Lax' | 'None';
@@ -310,7 +327,7 @@ export const instagramWall = (url: string, text: string) => {
 };
 
 export const instagramApiFailure = (message: string) =>
-  instagramWall('', message);
+  instagramRateLimited(0, message) || instagramWall('', message);
 
 export const instagramRelease = (
   body: any,

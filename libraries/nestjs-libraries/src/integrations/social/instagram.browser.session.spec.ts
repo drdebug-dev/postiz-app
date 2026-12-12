@@ -1,7 +1,10 @@
 import {
   INSTAGRAM_CHECKPOINT,
+  INSTAGRAM_RATE_LIMITED,
   INSTAGRAM_SESSION_EXPIRED,
   INSTAGRAM_TWO_FACTOR,
+  instagramApiFailure,
+  instagramRateLimited,
   instagramRelease,
   instagramWall,
   parseInstagramSession,
@@ -161,6 +164,17 @@ describe('instagram walls and permalinks', () => {
       INSTAGRAM_CHECKPOINT
     );
     expect(instagramWall('', 'two_factor_required')).toBe(INSTAGRAM_TWO_FACTOR);
+    expect(
+      instagramRateLimited(
+        401,
+        '{"message":"Please wait a few minutes before you try again.","require_login":true}'
+      )
+    ).toBe(INSTAGRAM_RATE_LIMITED);
+    expect(instagramRateLimited(429, '')).toBe(INSTAGRAM_RATE_LIMITED);
+    expect(instagramRateLimited(200, '{"status":"ok"}')).toBeUndefined();
+    expect(
+      instagramApiFailure('Please wait a few minutes before you try again.')
+    ).toBe(INSTAGRAM_RATE_LIMITED);
   });
 
   it('builds the feed and reel permalinks from the configure response', () => {

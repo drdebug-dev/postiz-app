@@ -1,0 +1,86 @@
+timezone: Asia/Tehran
+album_wait_seconds: 5
+# Text-only messages attach to a waiting media post, else the newest media
+# post from this many minutes, else they wait for the next media post.
+attach_window_minutes: 10
+fallback_delay_minutes: 5
+
+# Fetch product pages linked from a caption. Failures stay on the raw post
+# and generation continues with the caption alone.
+page_fetch:
+  timeout_seconds: 15
+  max_bytes: 1500000
+  max_redirects: 5
+  max_urls: 5
+  text_chars: 8000
+  user_agent: wpland-content-pipeline/1.0
+
+# One raw post is one Telegram message or album: media plus caption.
+# Roles: main, cover, gallery.
+# Exactly one video and one or more photos: the video is main, the first
+# photo is cover, later photos are gallery. The cover is never sent as its
+# own attachment.
+#
+# with_video: roles attached when a video exists (video files only).
+# photos: roles attached when there is no video.
+# cover_as:
+#   thumbnail — video image.thumbnail. instagram and instagram-standalone
+#     turn one video into a Reel and send that URL as cover_url.
+#     instagram-browser has no cover field; one video file is a Reel, and a
+#     second file would be a carousel, so the cover stays off the attachment list.
+#     Postiz only accepts thumbnail when it is an http(s) URL with a public host.
+#     PUBLIC_MEDIA_BASE_URL, when set, rewrites a localhost upload origin
+#     before the cover is attached. Empty leaves the cover off the draft.
+#   settings.thumbnail — YouTube settings.thumbnail {id, path}.
+#   omit — do not attach the cover.
+media:
+  default:
+    with_video: [main]
+    photos: [main, gallery]
+    cover_as: omit
+  instagram:
+    with_video: [main]
+    photos: [main, gallery]
+    cover_as: thumbnail
+  youtube:
+    with_video: [main]
+    photos: [main, gallery]
+    cover_as: settings.thumbnail
+
+# First non-disabled integration whose identifier is in this list wins.
+# Set integration_ids.<platform> to a Postiz integration id to override.
+platforms:
+  telegram:
+    identifiers: [telegram]
+    slots: ["10:00", "18:00"]
+    settings: {}
+  instagram:
+    identifiers: [instagram-browser, instagram, instagram-standalone]
+    slots: ["10:00", "18:00"]
+    settings:
+      # The DTO only allows post or story. One video is a Reel (see media.instagram).
+      # Photos only stay post; several photos are a carousel. post_type is not
+      # set for instagram-browser because that provider has no settings DTO.
+      instagram:
+        post_type: post
+      instagram-standalone:
+        post_type: post
+  x:
+    identifiers: [x]
+    slots: ["10:00", "18:00"]
+    settings:
+      x:
+        who_can_reply_post: everyone
+  linkedin:
+    identifiers: [linkedin, linkedin-page]
+    slots: ["10:00", "18:00"]
+    settings: {}
+  youtube:
+    identifiers: [youtube]
+    slots: ["10:00", "18:00"]
+    settings:
+      youtube:
+        type: public
+        selfDeclaredMadeForKids: "no"
+
+integration_ids: {}

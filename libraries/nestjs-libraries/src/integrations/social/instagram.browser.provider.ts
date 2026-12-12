@@ -22,20 +22,14 @@ import {
   SocialProvider,
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import {
-  INSTAGRAM_APP_ID,
-  INSTAGRAM_CHECKPOINT,
   INSTAGRAM_SESSION_EXPIRED,
-  INSTAGRAM_TWO_FACTOR,
   InstagramSession,
-  instagramApiFailure,
-  instagramBrowserUserAgent,
-  instagramCookieHeader,
-  instagramWall,
   parseInstagramSession,
 } from '@gitroom/nestjs-libraries/integrations/social/instagram.browser.session';
 import {
   publishInstagramBrowserPost,
   removeTemporaryFiles,
+  verifyInstagramBrowserSession,
 } from '@gitroom/nestjs-libraries/integrations/social/instagram.browser.publish';
 
 const IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'webp'];
@@ -128,88 +122,8 @@ export class InstagramBrowserProvider
     };
   }
 
-  private async loadAccount(session: InstagramSession) {
-    const headers = {
-      Cookie: instagramCookieHeader(session),
-      'X-CSRFToken': session.csrftoken,
-      'X-IG-App-ID': INSTAGRAM_APP_ID,
-      'X-Requested-With': 'XMLHttpRequest',
-      Referer: 'https://www.instagram.com/',
-      'User-Agent': instagramBrowserUserAgent(),
-      Accept: '*/*',
-      'Accept-Language': 'en-US,en;q=0.9',
-    };
-    let response: Response;
-    try {
-      response = await fetch(
-        'https://www.instagram.com/api/v1/accounts/current_user/?edit=true',
-        {
-          headers,
-          redirect: 'manual',
-          signal: AbortSignal.timeout(20000),
-        }
-      );
-    } catch (err) {
-      console.log('Instagram session check could not reach Instagram');
-      return 'Could not reach Instagram to check this session. Confirm this server can open instagram.com and try again.';
-    }
-
-    if (response.status >= 300 && response.status < 400) {
-      return INSTAGRAM_SESSION_EXPIRED;
-    }
-    if (response.status === 429) {
-      return 'Instagram is rate limiting this server. Wait a few minutes and try connecting again.';
-    }
-    if (response.status >= 500) {
-      return 'Instagram did not answer the session check. Try connecting again in a few minutes.';
-    }
-
-    const raw = await response.text();
-    if (!raw || raw.trim().startsWith('<')) {
-      return INSTAGRAM_SESSION_EXPIRED;
-    }
-    let data: any;
-    try {
-      data = JSON.parse(raw);
-    } catch (err) {
-      return INSTAGRAM_SESSION_EXPIRED;
-    }
-
-    const failure = instagramApiFailure(
-      String(data?.message || data?.error_type || '')
-    );
-    if (failure) {
-      return failure;
-    }
-    if (data?.checkpoint_url) {
-      return INSTAGRAM_CHECKPOINT;
-    }
-    if (data?.two_factor_required) {
-      return INSTAGRAM_TWO_FACTOR;
-    }
-
-    const user = data?.user || data?.form_data || {};
-    const username = String(user.username || '').replace(/^@/, '').trim();
-    if (!username || data?.status === 'fail') {
-      const wall = instagramWall('', raw.slice(0, 2000));
-      return (
-        wall ||
-        'Instagram did not accept this session. Paste sessionid, csrftoken and ds_user_id from a browser where you are logged in.'
-      );
-    }
-
-    const id = String(user.pk_id || user.pk || session.ds_user_id);
-    const name = String(user.full_name || user.fullName || '').trim();
-    const picture = String(
-      user.profile_pic_url_hd || user.profile_pic_url || user.profile_pic || ''
-    );
-
-    return {
-      id,
-      username,
-      name: name || username,
-      picture,
-    };
+  private loadAccount(session: InstagramSession) {
+    return verifyInstagramBrowserSession(session);
   }
 
   async authenticate(params: { code: string; codeVerifier: string; refresh?: string }) {

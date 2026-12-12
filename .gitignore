@@ -5,6 +5,7 @@ dist
 tmp
 /out-tsc
 .env
+.env.local.bak*
 .apple
 # dependencies
 node_modules
@@ -66,3 +67,21 @@ apps/frontend/public/g.js
 apps/frontend/public/f.js
 apps/frontend/public/x.js
 apps/frontend/public/l.js
+
+# Local secrets, backups and runtime data (never commit)
+.env.local
+.env.local.*
+.env.*.local
+*.bak
+*.bak[0-9]*
+*.sqlite
+*.sqlite3
+*.db
+content-pipeline/data/
+content-pipeline/media/
+content-pipeline/backup-attach/
+**/cookies*.json
+**/*session*.json
+**/storage-state*.json
+*.pem
+*.key

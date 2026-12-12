@@ -6,17 +6,27 @@ import {
 import { setHeartbeatDetails } from '@gitroom/nestjs-libraries/temporal/temporal.heartbeat';
 import type { Browser, BrowserContext, Locator, Page } from 'playwright';
 import {
+  INSTAGRAM_APP_ID,
   INSTAGRAM_CHECKPOINT,
+  INSTAGRAM_RATE_LIMITED,
   INSTAGRAM_SESSION_EXPIRED,
   INSTAGRAM_TWO_FACTOR,
   InstagramSession,
   instagramApiFailure,
   instagramBrowserHeadless,
   instagramBrowserUserAgent,
+  instagramCookieHeader,
+  instagramRateLimited,
   instagramRelease,
   instagramWall,
 } from './instagram.browser.session';
 
+export type InstagramBrowserAccount = {
+  id: string;
+  username: string;
+  name: string;
+  picture: string;
+};
 const IDENTIFIER = 'instagram-browser';
 
 let browserChain: Promise<unknown> = Promise.resolve();
@@ -69,20 +79,132 @@ const dismissBanners = async (page: Page) => {
   }
 };
 
-const assertLoggedIn = async (page: Page) => {
+const pageWall = async (page: Page) => {
   const url = page.url();
   const text = await page.locator('body').innerText({ timeout: 8000 }).catch(() => '');
   const wall = instagramWall(url, text.slice(0, 4000));
   if (wall) {
-    throw reconnectError(wall);
+    return wall;
+  }
+  const rate = instagramRateLimited(0, text.slice(0, 4000), url);
+  if (rate) {
+    return rate;
   }
   const loginForm = page.locator('input[name="username"]');
   if (
     (await loginForm.count().catch(() => 0)) > 0 &&
     (await loginForm.first().isVisible().catch(() => false))
   ) {
-    throw reconnectError(INSTAGRAM_SESSION_EXPIRED);
+    return INSTAGRAM_SESSION_EXPIRED;
   }
+  return undefined;
+};
+
+const assertLoggedIn = async (page: Page) => {
+  const wall = await pageWall(page);
+  if (wall === INSTAGRAM_RATE_LIMITED) {
+    throw composerError(wall);
+  }
+  if (wall) {
+    throw reconnectError(wall);
+  }
+};
+
+const accountFromApiBody = (
+  data: any,
+  session: InstagramSession
+): InstagramBrowserAccount | undefined => {
+  const failure = instagramApiFailure(
+    String(data?.message || data?.error_type || '')
+  );
+  if (failure || data?.checkpoint_url || data?.two_factor_required) {
+    return undefined;
+  }
+  const user = data?.user || data?.form_data || {};
+  const username = String(user.username || '')
+    .replace(/^@/, '')
+    .trim();
+  if (!username || data?.status === 'fail') {
+    return undefined;
+  }
+  const name = String(user.full_name || user.fullName || '').trim();
+  return {
+    id: String(user.pk_id || user.pk || session.ds_user_id),
+    username,
+    name: name || username,
+    picture: String(
+      user.profile_pic_url_hd || user.profile_pic_url || user.profile_pic || ''
+    ),
+  };
+};
+
+const accountFromHomePage = async (
+  page: Page,
+  session: InstagramSession
+): Promise<InstagramBrowserAccount | undefined> => {
+  const scraped = await page
+    .evaluate(() => {
+      const images = Array.from(
+        document.querySelectorAll('img[alt*="profile picture" i]')
+      ) as HTMLImageElement[];
+      for (const image of images) {
+        const alt = (image.getAttribute('alt') || '').trim();
+        const match = alt.match(/^(.+?)(?:'s|’s) profile picture$/i);
+        if (!match?.[1]) {
+          continue;
+        }
+        return {
+          username: match[1].replace(/^@/, '').trim(),
+          picture: image.currentSrc || image.src || '',
+        };
+      }
+      const profile = document.querySelector(
+        'a[href^="/"][href$="/"]:not([href="/"])'
+      ) as HTMLAnchorElement | null;
+      const href = profile?.getAttribute('href') || '';
+      const fromHref = href.match(/^\/([A-Za-z0-9._]+)\/$/);
+      if (fromHref?.[1] && !['explore', 'reels', 'direct', 'accounts'].includes(fromHref[1])) {
+        return { username: fromHref[1], picture: '' };
+      }
+      return undefined;
+    })
+    .catch(() => undefined);
+  if (!scraped?.username) {
+    return undefined;
+  }
+  return {
+    id: session.ds_user_id,
+    username: scraped.username,
+    name: scraped.username,
+    picture: scraped.picture || '',
+  };
+};
+
+const launchInstagramContext = async (session: InstagramSession) => {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({
+    headless: instagramBrowserHeadless(),
+    args: [
+      '--disable-blink-features=AutomationControlled',
+      '--disable-dev-shm-usage',
+      '--no-sandbox',
+      '--disable-gpu',
+    ],
+  });
+  const context = await browser.newContext({
+    userAgent: instagramBrowserUserAgent(),
+    viewport: { width: 1366, height: 768 },
+    locale: 'en-US',
+    timezoneId: 'America/New_York',
+    deviceScaleFactor: 1,
+  });
+  await context.addInitScript(() => {
+    Object.defineProperty(navigator, 'webdriver', {
+      get: () => undefined,
+    });
+  });
+  await context.addCookies(session.cookies);
+  return { browser, context };
 };
 
 const enabledButton = async (page: Page, name: RegExp, timeout: number) => {
@@ -260,6 +382,9 @@ const publishInPage = async (
       (body?.status === 'fail'
         ? instagramWall(response.url(), JSON.stringify(body).slice(0, 2000))
         : undefined);
+    if (failure === INSTAGRAM_RATE_LIMITED) {
+      throw composerError(failure);
+    }
     if (failure) {
       throw reconnectError(failure);
     }
@@ -283,6 +408,159 @@ const publishInPage = async (
   );
 };
 
+const sessionFailure = (status: number, raw: string, url: string) => {
+  const limited = instagramRateLimited(status, raw, url);
+  let data: any;
+  try {
+    data = JSON.parse(raw);
+  } catch (err) {
+    data = undefined;
+  }
+  if (data && typeof data === 'object') {
+    const named = instagramApiFailure(
+      String(data?.message || data?.error_type || '')
+    );
+    if (named) {
+      return named;
+    }
+    if (data?.checkpoint_url) {
+      return INSTAGRAM_CHECKPOINT;
+    }
+    if (data?.two_factor_required) {
+      return INSTAGRAM_TWO_FACTOR;
+    }
+  }
+  if (limited) {
+    return limited;
+  }
+  if (status >= 300 && status < 400) {
+    return instagramWall(url, raw.slice(0, 2000)) || INSTAGRAM_SESSION_EXPIRED;
+  }
+  if (!raw || raw.trim().startsWith('<')) {
+    return instagramWall(url, raw.slice(0, 2000)) || INSTAGRAM_SESSION_EXPIRED;
+  }
+  return (
+    instagramWall(url, raw.slice(0, 2000)) ||
+    'Instagram did not accept this session. Paste sessionid, csrftoken and ds_user_id from a browser where you are logged in.'
+  );
+};
+
+// Instagram often answers the private account API with "please wait a few
+// minutes" from a datacenter IP even when the session cookies are valid.
+// The logged-in homepage is the fallback that still proves the session.
+export const verifyInstagramBrowserSession = (session: InstagramSession) =>
+  withBrowserLock(async (): Promise<InstagramBrowserAccount | string> => {
+    let browser: Browser | undefined;
+    let context: BrowserContext | undefined;
+    try {
+      const launched = await launchInstagramContext(session);
+      browser = launched.browser;
+      context = launched.context;
+      let apiFailure: string | undefined;
+      try {
+        const response = await context.request.get(
+          'https://www.instagram.com/api/v1/accounts/current_user/?edit=true',
+          {
+            headers: {
+              Cookie: instagramCookieHeader(session),
+              'X-CSRFToken': session.csrftoken,
+              'X-IG-App-ID': INSTAGRAM_APP_ID,
+              'X-Requested-With': 'XMLHttpRequest',
+              Referer: 'https://www.instagram.com/',
+              Accept: '*/*',
+            },
+            maxRedirects: 0,
+            timeout: 20_000,
+          }
+        );
+        const raw = await response.text();
+        let data: any;
+        try {
+          data = JSON.parse(raw);
+        } catch (err) {
+          data = undefined;
+        }
+        const account =
+          data && typeof data === 'object'
+            ? accountFromApiBody(data, session)
+            : undefined;
+        if (account) {
+          return account;
+        }
+        apiFailure = sessionFailure(response.status(), raw, response.url());
+        if (
+          apiFailure === INSTAGRAM_CHECKPOINT ||
+          apiFailure === INSTAGRAM_TWO_FACTOR
+        ) {
+          return apiFailure;
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.log(
+          `Instagram account API missed, checking the homepage: ${message
+            .replace(/sessionid=[^;\s]+/gi, 'sessionid=[redacted]')
+            .slice(0, 200)}`
+        );
+      }
+
+      const page = await context.newPage();
+      page.setDefaultTimeout(20_000);
+      page.setDefaultNavigationTimeout(30_000);
+      await page.goto('https://www.instagram.com/', {
+        waitUntil: 'domcontentloaded',
+        timeout: 30_000,
+      });
+      await dismissBanners(page);
+      await page
+        .locator('[aria-label="New post"], input[name="username"]')
+        .first()
+        .waitFor({ timeout: 12_000 })
+        .catch(() => undefined);
+
+      const wall = await pageWall(page);
+      if (wall === INSTAGRAM_CHECKPOINT || wall === INSTAGRAM_TWO_FACTOR) {
+        return wall;
+      }
+      const fromPage = await accountFromHomePage(page, session);
+      if (fromPage && wall !== INSTAGRAM_SESSION_EXPIRED) {
+        return fromPage;
+      }
+      // A datacenter IP often gets "please wait" or a login redirect while
+      // the same cookies still work in a normal browser. Don't call that
+      // an expired session.
+      if (
+        apiFailure === INSTAGRAM_RATE_LIMITED ||
+        wall === INSTAGRAM_RATE_LIMITED
+      ) {
+        return INSTAGRAM_RATE_LIMITED;
+      }
+      if (wall) {
+        return wall;
+      }
+      return (
+        apiFailure ||
+        'Instagram did not accept this session. Paste sessionid, csrftoken and ds_user_id from a browser where you are logged in.'
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (
+        chromiumMissing(err) ||
+        /Cannot find module ['"]playwright['"]/i.test(message)
+      ) {
+        return 'Chromium is not installed, so Instagram could not be opened. On this machine run: pnpm exec playwright install --with-deps chromium';
+      }
+      console.log(
+        `Instagram session check failed: ${message
+          .replace(/sessionid=[^;\s]+/gi, 'sessionid=[redacted]')
+          .slice(0, 300)}`
+      );
+      return 'Could not reach Instagram to check this session. Confirm this server can open instagram.com and try again.';
+    } finally {
+      await context?.close().catch(() => undefined);
+      await browser?.close().catch(() => undefined);
+    }
+  });
+
 export const publishInstagramBrowserPost = (input: {
   session: InstagramSession;
   caption: string;
@@ -295,29 +573,9 @@ export const publishInstagramBrowserPost = (input: {
     let context: BrowserContext | undefined;
     try {
       setHeartbeatDetails('instagram-browser: launch');
-      const { chromium } = await import('playwright');
-      browser = await chromium.launch({
-        headless: instagramBrowserHeadless(),
-        args: [
-          '--disable-blink-features=AutomationControlled',
-          '--disable-dev-shm-usage',
-          '--no-sandbox',
-          '--disable-gpu',
-        ],
-      });
-      context = await browser.newContext({
-        userAgent: instagramBrowserUserAgent(),
-        viewport: { width: 1366, height: 768 },
-        locale: 'en-US',
-        timezoneId: 'America/New_York',
-        deviceScaleFactor: 1,
-      });
-      await context.addInitScript(() => {
-        Object.defineProperty(navigator, 'webdriver', {
-          get: () => undefined,
-        });
-      });
-      await context.addCookies(input.session.cookies);
+      const launched = await launchInstagramContext(input.session);
+      browser = launched.browser;
+      context = launched.context;
       const page = await context.newPage();
       page.setDefaultTimeout(45_000);
       page.setDefaultNavigationTimeout(60_000);
